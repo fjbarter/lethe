@@ -13,6 +13,7 @@ add_library(lethe-fem-dem
   postprocessing_cfd_dem.cc
   quadrature_points_data_out.cc
   sharp_ib_periodic_boundaries.cc
+  sharp_ib_stencil_search.cc
   vans_assemblers.cc
   # Headers
   ../../include/fem-dem/average_velocities_with_void_fraction.h
@@ -28,6 +29,7 @@ add_library(lethe-fem-dem
   ../../include/fem-dem/postprocessing_cfd_dem.h
   ../../include/fem-dem/quadrature_points_data_out.h
   ../../include/fem-dem/sharp_ib_periodic_boundaries.h
+  ../../include/fem-dem/sharp_ib_stencil_search.h
   ../../include/fem-dem/vans_assemblers.h)
 
 deal_ii_setup_target(lethe-fem-dem)
