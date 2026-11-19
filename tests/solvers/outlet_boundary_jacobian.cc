@@ -105,8 +105,8 @@ check_jacobian(const unsigned int degree,
         scratch.face_phi_u[face][q][j] =
           scratch.fe_face_values[FEValuesExtractors::Vector(0)].value(j, q);
     }
-  BoundaryConditions::NSBoundaryConditions<dim> boundaries;
-  boundaries.type[2] = BoundaryConditions::BoundaryType::outlet;
+  BoundaryConditions::FluidDynamicsBoundaryConditions<dim> boundaries;
+  boundaries.type[2] = BoundaryConditions::FluidDynamicsBoundaryType::outlet;
   boundaries.beta[2] = beta;
   OutletBoundaryCondition<dim>         assembler(control, boundaries);
   StabilizedMethodsTensorCopyData<dim> matrix_data(n_dofs, quadrature.size());
