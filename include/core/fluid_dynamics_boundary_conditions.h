@@ -121,6 +121,12 @@ namespace BoundaryConditions
     /// outlets for a corresponding id.
     std::map<types::boundary_id, double> beta;
 
+    /// EXPERIMENTAL. Map containing, for each outlet, the velocity scale over
+    /// which the kink of the backflow term min(0, u.n) is smoothed. Zero keeps
+    /// the original non-smooth term. Only used by the matrix-based
+    /// Navier-Stokes outlet assembler (OutletBoundaryCondition).
+    std::map<types::boundary_id, double> backflow_smoothing_velocity;
+
     /// Map containing the boundary layer thickness used to compute the tangent
     /// penalization parameter of partial slip BCs for a corresponding id.
     std::map<types::boundary_id, double> boundary_layer_thickness;
