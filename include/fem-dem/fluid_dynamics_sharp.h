@@ -24,11 +24,13 @@
 #include <deal.II/base/point.h>
 #include <deal.II/base/tensor.h>
 #include <deal.II/base/types.h>
+#include <deal.II/grid/cell_id.h>
 
 #include <deal.II/particles/particle_handler.h>
 
 #include <map>
 #include <set>
+#include <string>
 #include <tuple>
 #include <unordered_set>
 #include <utility>
@@ -563,6 +565,62 @@ private:
   std::map<std::pair<unsigned int, std::array<double, 3>>,
            DebugClassificationRecord>
     debug_classification;
+
+  /**
+   * @brief When SHARP_DEBUG_STENCIL_CHANGES is set, record how a DoF of a cut
+   * cell was treated in the current sharp-edge assembly.
+   *
+   * @param key DoF index (pressure dummy-DoF records use a separate key).
+   * @param particle_id Particle whose immersed boundary constrains the DoF.
+   * @param stencil_cell Cell holding the extrapolation stencil.
+   * @param flags Bit set of the reasons for the treatment (see the .cc).
+   * @param point Support point of the DoF.
+   */
+  void
+  debug_record_stencil_state(
+    const types::global_dof_index                         key,
+    const unsigned int                                    particle_id,
+    const typename DoFHandler<dim>::active_cell_iterator &stencil_cell,
+    const unsigned int                                    flags,
+    const Point<dim>                                     &point);
+
+  /**
+   * @brief When SHARP_DEBUG_STENCIL_CHANGES is set, print the DoF treatments
+   * and the cut/inside cell classifications that changed since the previous
+   * assembly of the same time step (per rank, silent if nothing changed).
+   */
+  void
+  debug_report_stencil_changes();
+
+  /**
+   * @brief Whether a point is the probe point given by SHARP_DEBUG_DOF_POINT
+   * ("x,y,z"); the sharp-edge assembly prints every visit of that DoF.
+   *
+   * @param point Support point to test.
+   * @return True if the point matches the probe within 1e-9.
+   */
+  bool
+  debug_is_probe_point(const Point<dim> &point) const;
+
+  /// Treatment of one DoF in one sharp-edge assembly.
+  struct DebugStencilState
+  {
+    unsigned int particle_id = 0;
+    std::string  stencil_cell;
+    unsigned int flags = 0;
+    Point<dim>   point;
+  };
+  /// Snapshots of the previous Newton iteration, per assembly call within an
+  /// iteration (the full and the right-hand-side-only assemblies differ).
+  std::map<unsigned int, std::map<types::global_dof_index, DebugStencilState>>
+    debug_stencil_previous;
+  std::map<types::global_dof_index, DebugStencilState> debug_stencil_current;
+  /// Cell id -> (1 + primary cutting particle) or (1000001 + inside particle).
+  std::map<unsigned int, std::map<std::string, unsigned int>>
+               debug_cut_previous;
+  unsigned int debug_stencil_step   = numbers::invalid_unsigned_int;
+  unsigned int debug_stencil_newton = numbers::invalid_unsigned_int;
+  unsigned int debug_stencil_call   = 0;
   // SHARP-TEMPORARY-DEBUG-BOTTOM
 
   /**
@@ -1031,6 +1089,17 @@ private:
   std::map<typename DoFHandler<dim>::active_cell_iterator,
            OverconstrainedFluidCellInfo>
     overconstrained_fluid_cell_map;
+
+  /**
+   * Particle chosen for each overconstrained fluid cell at its previous
+   * classification. The closest particle to the cell barycenter is a hard
+   * tie-break: for a cell (nearly) equidistant from two particles, motions of
+   * 1e-4 h between Newton iterations flip the choice, which flips which
+   * particle's immersed-boundary equation the shared DoFs receive and locks
+   * the Newton solver in a limit cycle. The previous choice is kept unless
+   * another particle is closer by more than the sign-hysteresis band.
+   */
+  std::map<CellId, unsigned int> overconstrained_previous_particle;
 
   /*
    * These vectors and map are used to keep track of the DOFs that are

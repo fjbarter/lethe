@@ -654,6 +654,56 @@ FluidDynamicsSharp<dim>::generate_cut_cells_map()
                             }
                         }
 
+                      // Hysteresis on the closest-particle choice: keep the
+                      // particle chosen at the previous classification unless
+                      // another one is closer by more than the band (see
+                      // overconstrained_previous_particle).
+                      const auto previous =
+                        overconstrained_previous_particle.find(cell->id());
+                      if (previous != overconstrained_previous_particle.end() &&
+                          previous->second != particle_current_id &&
+                          previous->second < particles.size())
+                        {
+                          const unsigned int previous_id = previous->second;
+                          const Point<dim>   saved_position =
+                            particles[previous_id].position;
+                          double         previous_distance =
+                            std::numeric_limits<double>::max();
+                          Tensor<1, dim> previous_shift;
+                          for (const auto &periodic_shift :
+                               get_periodic_particle_shifts(
+                                 saved_position,
+                                 particle_support_radius(
+                                   particles[previous_id])))
+                            {
+                              set_particle_position_from_periodic_shift(
+                                previous_id, saved_position, periodic_shift);
+                              const double distance =
+                                particles[previous_id].get_levelset(
+                                  cell->barycenter(), cell);
+                              if (std::abs(distance) <
+                                  std::abs(previous_distance))
+                                {
+                                  previous_distance = distance;
+                                  previous_shift    = periodic_shift;
+                                }
+                            }
+                          if (particles[previous_id].position != saved_position)
+                            particles[previous_id].set_position(saved_position);
+
+                          if (std::abs(previous_distance) <=
+                              std::abs(particle_current_distance) +
+                                sign_hysteresis.get_band())
+                            {
+                              particle_current_id       = previous_id;
+                              particle_current_distance = previous_distance;
+                              periodic_shift_for_overconstrained_cell =
+                                previous_shift;
+                            }
+                        }
+                      overconstrained_previous_particle[cell->id()] =
+                        particle_current_id;
+
                       for (const auto &local_dof_index : local_dof_indices)
                         {
                           dof_with_more_then_one_particle[local_dof_index] =
@@ -4157,6 +4207,39 @@ FluidDynamicsSharp<dim>::sharp_edge()
                     global_index_overwrite,
                     cache_particle_id,
                     periodic_frame_index};
+                  // SHARP-TEMPORARY-DEBUG-TOP
+                  if (debug_is_probe_point(
+                        support_points[local_dof_indices[i]]))
+                    {
+                      std::ostringstream probe;
+                      probe << std::scientific << std::setprecision(9)
+                            << "[SHARP-TEMP] dof_probe visit step="
+                            << this->simulation_control->get_iteration_number()
+                            << " newton=" << this->get_current_newton_iteration()
+                            << " rank="
+                            << Utilities::MPI::this_mpi_process(
+                                 this->mpi_communicator)
+                            << " dof=" << global_index_overwrite
+                            << " comp=" << this->fe->system_to_component_index(i).first
+                            << " cell=" << cell_cut->id().to_string()
+                            << " centre=" << cell_cut->center()
+                            << " ghost=" << cell_cut->is_ghost()
+                            << " cut=" << cell_is_cut
+                            << " overconstrained=" << cell_is_overconstrained
+                            << " ib_particle=" << ib_particle_id
+                            << " cutting=";
+                      for (const auto id : cutting_particle_ids)
+                        probe << id << ",";
+                      probe << " already_done="
+                            << (ib_done.find(stencil_cache_key) != ib_done.end())
+                            << " levelset_owner="
+                            << particles[ib_particle_id].get_levelset(
+                                 support_points[local_dof_indices[i]], cell_cut)
+                            << " owner_position="
+                            << particles[ib_particle_id].position;
+                      std::cout << probe.str() << std::endl;
+                    }
+                  // SHARP-TEMPORARY-DEBUG-BOTTOM
                   if (ib_done.find(stencil_cache_key) == ib_done.end())
                     {
                       const int component_i =
@@ -4435,6 +4518,47 @@ FluidDynamicsSharp<dim>::sharp_edge()
                                   dof_on_ib = true;
                                 }
                             }
+                          // SHARP-TEMPORARY-DEBUG-TOP
+                          if (debug_is_probe_point(
+                                support_points[local_dof_indices[i]]))
+                            {
+                              std::ostringstream probe;
+                              probe << std::scientific << std::setprecision(9)
+                                    << "[SHARP-TEMP] dof_probe stencil step="
+                                    << this->simulation_control
+                                         ->get_iteration_number()
+                                    << " newton="
+                                    << this->get_current_newton_iteration()
+                                    << " dof=" << global_index_overwrite
+                                    << " ib_particle=" << ib_particle_id
+                                    << " query=" << point_to_find_cell
+                                    << " stencil_cell="
+                                    << stencil_cell->id().to_string()
+                                    << " stencil_centre="
+                                    << stencil_cell->center()
+                                    << " stencil_cut=" << cell2_is_cut
+                                    << " stencil_cut_by="
+                                    << cut_cells_map[stencil_cell]
+                                         .primary_particle_id
+                                    << " point_in_cell=" << point_in_cell
+                                    << " close_to_wall="
+                                    << particle_close_to_wall
+                                    << " overconstrained="
+                                    << cell2_is_overconstrained;
+                              std::cout << probe.str() << std::endl;
+                            }
+                          debug_record_stencil_state(
+                            global_index_overwrite,
+                            ib_particle_id,
+                            stencil_cell,
+                            (cell2_is_cut ? 1u : 0u) |
+                              (point_in_cell ? 2u : 0u) |
+                              (cell2_is_overconstrained ? 4u : 0u) |
+                              (particle_close_to_wall ? 8u : 0u) |
+                              (use_ib_for_pressure ? 16u : 0u) |
+                              (dof_on_ib ? 32u : 0u),
+                            support_points[local_dof_indices[i]]);
+                          // SHARP-TEMPORARY-DEBUG-BOTTOM
                           // Define the variable used for the
                           // extrapolation of the actual solution at the
                           // boundaries in order to define the correction
@@ -4710,6 +4834,15 @@ FluidDynamicsSharp<dim>::sharp_edge()
                                     sum_line);
                                   auto &system_rhs = this->system_rhs;
                                   system_rhs(global_index_overwrite) = 0;
+                                  // SHARP-TEMPORARY-DEBUG-TOP
+                                  debug_record_stencil_state(
+                                    numbers::invalid_dof_index - 1 -
+                                      global_index_overwrite,
+                                    ib_particle_id,
+                                    cell_cut,
+                                    64u,
+                                    support_points[global_index_overwrite]);
+                                  // SHARP-TEMPORARY-DEBUG-BOTTOM
                                 }
                             }
                         }
@@ -4729,6 +4862,7 @@ FluidDynamicsSharp<dim>::sharp_edge()
   // SHARP-TEMPORARY-DEBUG-TOP
   debug_report_classification();
   debug_report_stencil_queries();
+  debug_report_stencil_changes();
   // SHARP-TEMPORARY-DEBUG-BOTTOM
 }
 
@@ -6071,6 +6205,188 @@ FluidDynamicsSharp<dim>::debug_report_stencil_queries()
                 << " searches=" << totals[0] << " far_queries=" << totals[1]
                 << " periodic_fallbacks=" << totals[2] << std::endl;
   debug_stencil_counts_local = {};
+}
+
+// Flags recorded per DoF: 1 stencil cell is cut, 2 stencil point lies in the
+// cut cell, 4 stencil cell overconstrained, 8 no stencil cell (wall fallback),
+// 16 pressure imposed through the IB, 32 DoF on the IB, 64 dummy pressure DoF.
+template <int dim>
+void
+FluidDynamicsSharp<dim>::debug_record_stencil_state(
+  const types::global_dof_index                         key,
+  const unsigned int                                    particle_id,
+  const typename DoFHandler<dim>::active_cell_iterator &stencil_cell,
+  const unsigned int                                    flags,
+  const Point<dim>                                     &point)
+{
+  static const bool enabled =
+    std::getenv("SHARP_DEBUG_STENCIL_CHANGES") != nullptr;
+  if (!enabled)
+    return;
+  DebugStencilState &state = debug_stencil_current[key];
+  state.particle_id        = particle_id;
+  state.stencil_cell       = stencil_cell == this->dof_handler->end() ?
+                               std::string("none") :
+                               stencil_cell->id().to_string();
+  state.flags              = flags;
+  state.point              = point;
+}
+
+template <int dim>
+bool
+FluidDynamicsSharp<dim>::debug_is_probe_point(const Point<dim> &point) const
+{
+  static const std::vector<double> probe = []() {
+    std::vector<double> values;
+    if (const char *env = std::getenv("SHARP_DEBUG_DOF_POINT"))
+      {
+        std::stringstream in(env);
+        std::string       item;
+        while (std::getline(in, item, ','))
+          values.push_back(std::stod(item));
+      }
+    return values;
+  }();
+  if (probe.size() != dim)
+    return false;
+  for (int d = 0; d < dim; ++d)
+    if (std::abs(point[d] - probe[d]) > 1e-9)
+      return false;
+  return true;
+}
+
+template <int dim>
+void
+FluidDynamicsSharp<dim>::debug_report_stencil_changes()
+{
+  static const bool enabled =
+    std::getenv("SHARP_DEBUG_STENCIL_CHANGES") != nullptr;
+  if (!enabled)
+    return;
+
+  const unsigned int step = this->simulation_control->get_iteration_number();
+  const unsigned int newton = this->get_current_newton_iteration();
+  const unsigned int rank =
+    Utilities::MPI::this_mpi_process(this->mpi_communicator);
+
+  // Cut (1 + particle) and inside (1000001 + particle) locally owned cells.
+  std::map<std::string, unsigned int> cut_current;
+  for (const auto &[cell, info] : cut_cells_map)
+    if (cell->is_locally_owned() && info.is_cut)
+      cut_current[cell->id().to_string()] = 1 + info.primary_particle_id;
+  for (const auto &[cell, info] : cells_inside_map)
+    if (cell->is_locally_owned() && info.is_inside)
+      cut_current[cell->id().to_string()] = 1000001 + info.particle_id;
+
+  // Compare with the same assembly call of the previous Newton iteration.
+  if (step != debug_stencil_step)
+    {
+      debug_stencil_previous.clear();
+      debug_cut_previous.clear();
+    }
+  if (step != debug_stencil_step || newton != debug_stencil_newton)
+    debug_stencil_call = 0;
+  else
+    ++debug_stencil_call;
+  const unsigned int call = debug_stencil_call;
+  auto &previous     = debug_stencil_previous[call];
+  auto &cut_previous = debug_cut_previous[call];
+
+  if (step == debug_stencil_step && !previous.empty())
+    {
+      struct Counts
+      {
+        unsigned int             owner = 0, cell = 0, flags = 0;
+        unsigned int             appear = 0, vanish = 0, cut = 0;
+        std::vector<std::string> examples;
+      };
+      std::map<unsigned int, Counts> counts;
+
+      const auto describe = [](const char              *kind,
+                               const DebugStencilState *before,
+                               const DebugStencilState *now) {
+        const DebugStencilState &s = now != nullptr ? *now : *before;
+        std::ostringstream       out;
+        out << std::scientific << std::setprecision(6) << kind
+            << " point=" << s.point;
+        out << " owner="
+            << (before ? std::to_string(before->particle_id) : "-") << "->"
+            << (now ? std::to_string(now->particle_id) : "-");
+        out << " flags=" << (before ? std::to_string(before->flags) : "-")
+            << "->" << (now ? std::to_string(now->flags) : "-");
+        out << " cell=" << (before ? before->stencil_cell : "-") << "->"
+            << (now ? now->stencil_cell : "-");
+        return out.str();
+      };
+      const auto add_example = [](Counts &c, const std::string &text) {
+        if (c.examples.size() < 4)
+          c.examples.push_back(text);
+      };
+
+      for (const auto &[key, now] : debug_stencil_current)
+        {
+          const auto it = previous.find(key);
+          if (it == previous.end())
+            {
+              Counts &c = counts[now.particle_id];
+              ++c.appear;
+              add_example(c, describe("appear", nullptr, &now));
+              continue;
+            }
+          const DebugStencilState &before = it->second;
+          if (before.particle_id == now.particle_id &&
+              before.stencil_cell == now.stencil_cell &&
+              before.flags == now.flags)
+            continue;
+          Counts &c = counts[now.particle_id];
+          c.owner += before.particle_id != now.particle_id;
+          c.cell += before.stencil_cell != now.stencil_cell;
+          c.flags += before.flags != now.flags;
+          add_example(c, describe("change", &before, &now));
+        }
+      for (const auto &[key, before] : previous)
+        if (debug_stencil_current.find(key) == debug_stencil_current.end())
+          {
+            Counts &c = counts[before.particle_id];
+            ++c.vanish;
+            add_example(c, describe("vanish", &before, nullptr));
+          }
+
+      const auto particle_of = [](const unsigned int code) {
+        return code > 1000000 ? code - 1000001 : code - 1;
+      };
+      for (const auto &[id, code] : cut_current)
+        {
+          const auto it = cut_previous.find(id);
+          if (it == cut_previous.end() || it->second != code)
+            ++counts[particle_of(code)].cut;
+        }
+      for (const auto &[id, code] : cut_previous)
+        if (cut_current.find(id) == cut_current.end())
+          ++counts[particle_of(code)].cut;
+
+      for (const auto &[particle, c] : counts)
+        {
+          std::ostringstream line;
+          line << "[SHARP-TEMP] stencil_change step=" << step
+               << " newton=" << newton << " call=" << call << " rank=" << rank
+               << " particle=" << particle << " owner=" << c.owner
+               << " cell=" << c.cell << " flags=" << c.flags
+               << " appear=" << c.appear << " vanish=" << c.vanish
+               << " cut_cells=" << c.cut;
+          for (const auto &text : c.examples)
+            line << "\n[SHARP-TEMP]   stencil_change_example step=" << step
+                 << " newton=" << newton << " rank=" << rank
+                 << " particle=" << particle << " " << text;
+          std::cout << line.str() << std::endl;
+        }
+    }
+
+  debug_stencil_step   = step;
+  debug_stencil_newton = newton;
+  previous.swap(debug_stencil_current);
+  debug_stencil_current.clear();
+  cut_previous.swap(cut_current);
 }
 // SHARP-TEMPORARY-DEBUG-BOTTOM
 
