@@ -836,6 +836,49 @@ private:
    */
   static constexpr double sign_hysteresis_band_fraction = 1e-2;
 
+  /**
+   * @brief Find the cell used to build the IB stencil of a DoF, keeping the
+   * cell chosen at the previous Newton iteration of the same time step while
+   * the query point is still inside it or within
+   * stencil_cell_hysteresis_band of it.
+   *
+   * The query point is dof + (dof - closest surface point) / 16, which lies on
+   * a cell face whenever the DoF is on a mesh plane through the particle
+   * centre. This happens systematically for a particle touching a wall when
+   * its radius is a multiple of h. The point then falls into one cell or its
+   * neighbour depending on sub-micron particle motion between Newton
+   * iterations, the two cells give different stencils, and Newton cycles
+   * between the two systems (gap_300 step 63: 228 stencils of one particle
+   * swapping cells at every iteration). Keeping the previous cell removes the
+   * switch; using a neighbouring cell for a point within 1e-2 h of its face is
+   * a negligible extrapolation.
+   *
+   * @param dof_index Global index of the DoF whose stencil is built.
+   * @param particle_id Particle defining the stencil.
+   * @param periodic_frame_index Periodic image frame of the particle.
+   * @param seed Cell cut by the particle, used for the nearby search.
+   * @param point Unwrapped stencil query point.
+   * @param shift Translation applied to the query and interpolation points.
+   * @return Containing cell, or end() when no cell contains the point (wall
+   * fallback; the caller substitutes the cut cell).
+   */
+  typename DoFHandler<dim>::active_cell_iterator
+  find_stencil_cell_with_hysteresis(
+    const types::global_dof_index                         dof_index,
+    const unsigned int                                    particle_id,
+    const int                                             periodic_frame_index,
+    const typename DoFHandler<dim>::active_cell_iterator &seed,
+    const Point<dim>                                     &point,
+    Tensor<1, dim>                                       &shift);
+
+  /**
+   * Tolerance, in reference-cell coordinates (a fraction of h for the
+   * Cartesian meshes used with Sharp-IB), within which a stencil query point
+   * may lie outside the previously used stencil cell and still keep it. Same
+   * value and reasoning as sign_hysteresis_band_fraction.
+   */
+  static constexpr double stencil_cell_hysteresis_band = 1e-2;
+
 
   /**
    * @brief Add matrix entry, expanding column constraints for periodic DoFs.
@@ -1126,6 +1169,21 @@ private:
     PeriodicFrameDofCacheKey,
     std::pair<typename DoFHandler<dim>::active_cell_iterator, Tensor<1, dim>>>
     ib_done;
+
+  /*
+   * Stencil cell and periodic shift used for each (DoF, particle, periodic
+   * frame) at the previous Newton iteration of the current time step; see
+   * find_stencil_cell_with_hysteresis(). Unlike ib_done, which is cleared at
+   * every assembly, this persists across Newton iterations. It is cleared at
+   * a new time step and whenever the DoFs are redistributed.
+   */
+  std::map<
+    PeriodicFrameDofCacheKey,
+    std::pair<typename DoFHandler<dim>::active_cell_iterator, Tensor<1, dim>>>
+    stencil_cell_hysteresis;
+
+  /// Time step for which stencil_cell_hysteresis holds entries.
+  unsigned int stencil_cell_hysteresis_step = numbers::invalid_unsigned_int;
 
   // Special assembler of the cells inside an IB particle
   std::vector<std::shared_ptr<NavierStokesAssemblerBase<dim>>>
