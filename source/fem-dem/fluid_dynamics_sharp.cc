@@ -28,8 +28,10 @@
 #include <deal.II/dofs/dof_tools.h>
 
 #include <deal.II/fe/fe_q.h>
+#include <deal.II/fe/mapping.h>
 
 #include <deal.II/grid/grid_tools.h>
+#include <deal.II/grid/reference_cell.h>
 
 #include <deal.II/lac/dynamic_sparsity_pattern.h>
 #include <deal.II/lac/full_matrix.h>
@@ -220,8 +222,21 @@ FluidDynamicsSharp<dim>::debug_trace_particles()
 {
   if (std::getenv("SHARP_DEBUG_PARTICLE_TRACE") == nullptr)
     return;
+  // Optional comma-separated particle ids, e.g.
+  // SHARP_DEBUG_PARTICLE_TRACE_IDS=83,60; all particles when unset.
+  std::set<unsigned int> trace_ids;
+  if (const char *ids = std::getenv("SHARP_DEBUG_PARTICLE_TRACE_IDS"))
+    {
+      std::istringstream list(ids);
+      std::string        item;
+      while (std::getline(list, item, ','))
+        if (!item.empty())
+          trace_ids.insert(static_cast<unsigned int>(std::stoul(item)));
+    }
   for (unsigned int p = 0; p < particles.size(); ++p)
     {
+      if (!trace_ids.empty() && trace_ids.count(p) == 0)
+        continue;
       std::ostringstream trace;
       trace << std::scientific << std::setprecision(15)
             << "[SHARP-TEMP] particle_trace step="
@@ -1764,44 +1779,29 @@ FluidDynamicsSharp<dim>::force_on_ib()
                                               support_points
                                                 [local_face_dof_indices[i]],
                                               cell);
+                                          cell_2 =
+                                            find_stencil_cell_with_hysteresis(
+                                              local_face_dof_indices[i],
+                                              p,
+                                              particle_frame_index,
+                                              cell,
+                                              point_to_find_cell,
+                                              force_periodic_shift);
+                                          // SHARP-TEMPORARY-DEBUG-TOP
                                           if (sharp_ib_periodic_boundaries
                                                 .is_periodic_enabled())
-                                            {
-                                              cell_2 =
-                                                find_periodic_stencil_cell(
-                                                  cell,
-                                                  point_to_find_cell,
-                                                  force_periodic_shift);
-                                              // SHARP-TEMPORARY-DEBUG-TOP
-                                              debug_check_stencil_query(
-                                                "force",
-                                                p,
-                                                local_face_dof_indices[i],
-                                                support_points
-                                                  [local_face_dof_indices[i]],
-                                                point_to_find_cell,
-                                                cell);
-                                              // SHARP-TEMPORARY-DEBUG-BOTTOM
-                                              if (cell_2 ==
-                                                  this->dof_handler->end())
-                                                cell_2 = cell;
-                                            }
-                                          else
-                                            {
-                                              try
-                                                {
-                                                  cell_2 = LetheGridTools::
-                                                    find_cell_around_point_with_neighbors<
-                                                      dim>(*this->dof_handler,
-                                                           vertices_to_cell,
-                                                           cell,
-                                                           point_to_find_cell);
-                                                }
-                                              catch (...)
-                                                {
-                                                  cell_2 = cell;
-                                                }
-                                            }
+                                            debug_check_stencil_query(
+                                              "force",
+                                              p,
+                                              local_face_dof_indices[i],
+                                              support_points
+                                                [local_face_dof_indices[i]],
+                                              point_to_find_cell,
+                                              cell);
+                                          // SHARP-TEMPORARY-DEBUG-BOTTOM
+                                          if (cell_2 ==
+                                              this->dof_handler->end())
+                                            cell_2 = cell;
                                           if (sharp_ib_periodic_boundaries
                                                 .is_periodic_enabled())
                                             ib_done[stencil_cache_key] = {
@@ -4411,39 +4411,24 @@ FluidDynamicsSharp<dim>::sharp_edge()
                           bool           particle_close_to_wall = false;
                           Tensor<1, dim> stencil_periodic_shift;
                           (void)particle_close_to_wall;
+                          stencil_cell = find_stencil_cell_with_hysteresis(
+                            global_index_overwrite,
+                            ib_particle_id,
+                            periodic_frame_index,
+                            cell_cut,
+                            point_to_find_cell,
+                            stencil_periodic_shift);
+                          // SHARP-TEMPORARY-DEBUG-TOP
                           if (sharp_ib_periodic_boundaries
                                 .is_periodic_enabled())
-                            {
-                              stencil_cell = find_periodic_stencil_cell(
-                                cell_cut,
-                                point_to_find_cell,
-                                stencil_periodic_shift);
-                              // SHARP-TEMPORARY-DEBUG-TOP
-                              debug_check_stencil_query(
-                                "sharp_edge",
-                                ib_particle_id,
-                                local_dof_indices[i],
-                                support_points[local_dof_indices[i]],
-                                point_to_find_cell,
-                                cell_cut);
-                              // SHARP-TEMPORARY-DEBUG-BOTTOM
-                            }
-                          else
-                            {
-                              try
-                                {
-                                  stencil_cell = LetheGridTools::
-                                    find_cell_around_point_with_neighbors<dim>(
-                                      *this->dof_handler,
-                                      vertices_to_cell,
-                                      cell_cut,
-                                      point_to_find_cell);
-                                }
-                              catch (...)
-                                {
-                                  stencil_cell = this->dof_handler->end();
-                                }
-                            }
+                            debug_check_stencil_query(
+                              "sharp_edge",
+                              ib_particle_id,
+                              local_dof_indices[i],
+                              support_points[local_dof_indices[i]],
+                              point_to_find_cell,
+                              cell_cut);
+                          // SHARP-TEMPORARY-DEBUG-BOTTOM
                           if (stencil_cell == this->dof_handler->end())
                             {
                               // Preserve the nonperiodic wall fallback.
@@ -5997,6 +5982,10 @@ FluidDynamicsSharp<dim>::setup_dofs_fd()
   const double h = GridTools::minimal_cell_diameter(*this->triangulation) /
                    std::sqrt(static_cast<double>(dim));
   sign_hysteresis.reinit(sign_hysteresis_band_fraction * h);
+  // Remembered stencil cells hold iterators and DoF indices of the old
+  // distribution.
+  stencil_cell_hysteresis.clear();
+  stencil_cell_hysteresis_step = numbers::invalid_unsigned_int;
   // Call the base class to do all standard setup (DoF distribution,
   // constraints, vector reinit, sparsity pattern, matrix reinit).
   FluidDynamicsMatrixBased<dim>::setup_dofs_fd();
@@ -6440,6 +6429,98 @@ FluidDynamicsSharp<dim>::find_periodic_stencil_cell(
       debug_last_stencil_unavailable = true;
       // SHARP-TEMPORARY-DEBUG-BOTTOM
     }
+  return cell;
+}
+
+template <int dim>
+typename DoFHandler<dim>::active_cell_iterator
+FluidDynamicsSharp<dim>::find_stencil_cell_with_hysteresis(
+  const types::global_dof_index                         dof_index,
+  const unsigned int                                    particle_id,
+  const int                                             periodic_frame_index,
+  const typename DoFHandler<dim>::active_cell_iterator &seed,
+  const Point<dim>                                     &point,
+  Tensor<1, dim>                                       &shift)
+{
+  // The remembered cells belong to the Newton iterations of one time step.
+  const unsigned int step = this->simulation_control->get_iteration_number();
+  if (step != stencil_cell_hysteresis_step)
+    {
+      stencil_cell_hysteresis.clear();
+      stencil_cell_hysteresis_step = step;
+    }
+
+  const bool periodic = sharp_ib_periodic_boundaries.is_periodic_enabled();
+  const PeriodicFrameDofCacheKey key = {dof_index,
+                                        particle_id,
+                                        periodic_frame_index};
+
+  // Point that the cell must contain, in the frame of the mesh.
+  Point<dim> query = point;
+  if (periodic)
+    query = sharp_ib_periodic_boundaries.wrap_point(point,
+                                                    periodic_domain_lower,
+                                                    periodic_domain_upper);
+  const Tensor<1, dim> query_shift = query - point;
+
+  const auto previous = stencil_cell_hysteresis.find(key);
+  if (previous != stencil_cell_hysteresis.end())
+    {
+      const auto &[previous_cell, previous_shift] = previous->second;
+      // The previous cell is kept only if the query is still in the same
+      // periodic image, so that the interpolation points keep their shift.
+      const double shift_tolerance =
+        1e-10 * std::max(1.0, previous_cell->diameter());
+      if ((previous_shift - query_shift).norm() <= shift_tolerance)
+        {
+          bool keep = false;
+          try
+            {
+              const Point<dim> unit =
+                this->mapping->transform_real_to_unit_cell(previous_cell,
+                                                           query);
+              keep = previous_cell->reference_cell().contains_point(
+                unit, stencil_cell_hysteresis_band);
+            }
+          catch (const typename Mapping<dim>::ExcTransformationFailed &)
+            {
+              keep = false;
+            }
+          if (keep)
+            {
+              shift = previous_shift;
+              // SHARP-TEMPORARY-DEBUG-TOP
+              debug_last_stencil_wrapped     = query;
+              debug_last_stencil_unavailable = false;
+              // SHARP-TEMPORARY-DEBUG-BOTTOM
+              return previous_cell;
+            }
+        }
+    }
+
+  typename DoFHandler<dim>::active_cell_iterator cell;
+  if (periodic)
+    cell = find_periodic_stencil_cell(seed, point, shift);
+  else
+    {
+      shift = Tensor<1, dim>();
+      try
+        {
+          cell = LetheGridTools::find_cell_around_point_with_neighbors<dim>(
+            *this->dof_handler, vertices_to_cell, seed, point);
+        }
+      catch (...)
+        {
+          cell = this->dof_handler->end();
+        }
+    }
+
+  // Only a real cell is remembered: the wall fallback (end()) is decided
+  // afresh, as before.
+  if (cell != this->dof_handler->end())
+    stencil_cell_hysteresis[key] = {cell, shift};
+  else
+    stencil_cell_hysteresis.erase(key);
   return cell;
 }
 
