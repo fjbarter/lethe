@@ -248,7 +248,15 @@ FluidDynamicsSharp<dim>::debug_trace_particles()
             << " velocity_residual=" << particles[p].previous_velocity_residual
             << " fluid_force=" << particles[p].fluid_forces
             << " contact_lubrication_impulse="
-            << particles[p].contact_impulsion;
+            << particles[p].contact_impulsion
+            << " omega_residual=" << particles[p].previous_omega_residual
+            << " fluid_torque=" << particles[p].fluid_torque
+            << " solid_contact=" << particles[p].solid_contact;
+      if (p < velocity_update_trace.size())
+        trace << " secant_over_added_mass="
+              << velocity_update_trace[p].secant_over_added_mass
+              << " update_kind=" << velocity_update_trace[p].kind
+              << " update_scale=" << velocity_update_trace[p].scale;
       this->pcout << trace.str() << std::endl;
     }
 }
@@ -2785,6 +2793,16 @@ FluidDynamicsSharp<dim>::integrate_particles()
         }
       const bool debug_position_path_on =
         std::getenv("SHARP_DEBUG_POSITION_PATH") != nullptr;
+      const char *uphill_damping_env =
+        std::getenv("SHARP_VELOCITY_UPHILL_DAMPING");
+      const bool uphill_damping_on =
+        uphill_damping_env != nullptr &&
+        std::string(uphill_damping_env) == "1";
+      if (velocity_uphill_damping.size() != particles.size())
+        velocity_uphill_damping.assign(particles.size(),
+                                       VelocityUphillDamping());
+      if (velocity_update_trace.size() != particles.size())
+        velocity_update_trace.assign(particles.size(), VelocityUpdateTrace());
       unsigned int debug_n_path_switch = 0;
       unsigned int debug_n_dem_path    = 0;
       double       debug_max_dem_gap   = 0.;
@@ -2854,6 +2872,7 @@ FluidDynamicsSharp<dim>::integrate_particles()
                 0.5 * volume * fluid_density / particles[p].mass / dt + DBL_MIN;
               double inverse_of_relaxation_coefficient_velocity =
                 initial_inverse_relaxation_velocity;
+              bool secant_is_uphill = false;
 
               // Evaluate the relaxation parameter using a generalization of the
               // secant method.
@@ -2872,9 +2891,13 @@ FluidDynamicsSharp<dim>::integrate_particles()
                       std::isfinite(residual_variation_squared) &&
                       dot_product_of_the_variation_vectors != 0. &&
                       residual_variation_squared > 0.)
-                    inverse_of_relaxation_coefficient_velocity =
-                      residual_variation_squared /
-                      dot_product_of_the_variation_vectors;
+                    {
+                      inverse_of_relaxation_coefficient_velocity =
+                        residual_variation_squared /
+                        dot_product_of_the_variation_vectors;
+                      secant_is_uphill =
+                        inverse_of_relaxation_coefficient_velocity > 0.;
+                    }
                 }
 
               // A particle's residual also changes when the fluid and other
@@ -2882,6 +2905,10 @@ FluidDynamicsSharp<dim>::integrate_particles()
               // suggest an almost zero or excessively large correction. Use
               // the added-mass estimate when the secant is outside these
               // bounds.
+              // SHARP-TEMPORARY-DEBUG-TOP
+              const double debug_raw_inverse =
+                inverse_of_relaxation_coefficient_velocity;
+              // SHARP-TEMPORARY-DEBUG-BOTTOM
               const double initial_inverse_magnitude =
                 std::abs(initial_inverse_relaxation_velocity);
               if (!std::isfinite(inverse_of_relaxation_coefficient_velocity) ||
@@ -2894,6 +2921,60 @@ FluidDynamicsSharp<dim>::integrate_particles()
                   initial_inverse_relaxation_velocity;
               // Relaxation parameter for the particle dynamics.
               double local_alpha = 1.;
+              // An uphill secant means that the last step overshot: shrink
+              // the fallback step of this particle; see VelocityUphillDamping.
+              if (uphill_damping_on)
+                {
+                  auto              &damping = velocity_uphill_damping[p];
+                  const unsigned int step =
+                    this->simulation_control->get_iteration_number();
+                  if (damping.step != step)
+                    {
+                      damping.step            = step;
+                      damping.scale           = 1.;
+                      damping.previous_uphill = false;
+                    }
+                  const bool damp =
+                    secant_is_uphill && !particles[p].solid_contact;
+                  if (damp && !damping.previous_uphill)
+                    damping.scale = std::max(0.5 * damping.scale,
+                                             velocity_uphill_damping_min_scale);
+                  damping.previous_uphill = damp;
+                  if (damp)
+                    {
+                      local_alpha = damping.scale;
+                      if (debug_position_path_on)
+                        {
+                          std::ostringstream line;
+                          line << std::scientific << std::setprecision(4)
+                               << "[SHARP-TEMP] velocity_uphill_damping step="
+                               << step << " newton="
+                               << this->get_current_newton_iteration()
+                               << " particle=" << p
+                               << " scale=" << damping.scale
+                               << " residual=" << residual_velocity.norm();
+                          this->pcout << line.str() << std::endl;
+                        }
+                    }
+                }
+              // SHARP-TEMPORARY-DEBUG-TOP
+              {
+                auto &t = velocity_update_trace[p];
+                const bool had_secant =
+                  debug_raw_inverse != initial_inverse_relaxation_velocity;
+                t.secant_over_added_mass =
+                  had_secant ?
+                    debug_raw_inverse / initial_inverse_relaxation_velocity :
+                    0.;
+                t.kind  = !had_secant ? 0 :
+                          debug_raw_inverse ==
+                              inverse_of_relaxation_coefficient_velocity ?
+                                          1 :
+                          secant_is_uphill ? 2 :
+                                             3;
+                t.scale = local_alpha;
+              }
+              // SHARP-TEMPORARY-DEBUG-BOTTOM
               // We keep in memory the state of the particle before the update
               // in case something went wrong and the particle is now outside of
               // the domain. If this is the case, the particle won't be updated.
