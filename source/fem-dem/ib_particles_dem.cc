@@ -19,8 +19,66 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <limits>
 #include <map>
+#include <string>
 #include <utility>
+
+namespace
+{
+  /**
+   * @brief Duration of contact to integrate the tangential displacement over
+   * in the sub-step in which a contact starts.
+   *
+   * The surfaces only slip against each other after they touch, so the
+   * tangential displacement of a new contact is the relative tangential
+   * velocity times the time since the touch, not times the whole sub-step.
+   * That time is the overlap divided by the approach speed at the last force
+   * evaluation, capped by the sub-step.
+   *
+   * @param[in] contact_info Contact whose last force evaluation stored the
+   * time since the touch.
+   * @param[in] dt_dem DEM sub-step.
+   *
+   * @return The duration, in [0, dt_dem].
+   */
+  template <typename ContactInfoType>
+  double
+  contact_onset_duration(const ContactInfoType &contact_info,
+                         const double           dt_dem)
+  {
+    // SHARP-TEMPORARY-EXPERIMENT-TOP
+    static const bool enabled = [] {
+      const char *env = std::getenv("SHARP_DEM_CONTACT_ONSET");
+      return env != nullptr && std::string(env) == "1";
+    }();
+    if (!enabled)
+      return dt_dem;
+    // SHARP-TEMPORARY-EXPERIMENT-BOTTOM
+    return std::clamp(contact_info.time_since_touch, 0., dt_dem);
+  }
+
+  /**
+   * @brief Store the time since the surfaces of a contact touched, i.e. their
+   * overlap divided by their approach speed, infinite if they are not
+   * approaching.
+   *
+   * @param[in] geometric_overlap Overlap of the surfaces.
+   * @param[in,out] contact_info Contact, whose normal_relative_velocity holds
+   * the approach speed of the last force evaluation.
+   */
+  template <typename ContactInfoType>
+  void
+  set_time_since_touch(const double geometric_overlap,
+                       ContactInfoType &contact_info)
+  {
+    contact_info.time_since_touch =
+      contact_info.normal_relative_velocity > 0. ?
+        geometric_overlap / contact_info.normal_relative_velocity :
+        std::numeric_limits<double>::infinity();
+  }
+} // namespace
 
 template <int dim>
 void
@@ -464,6 +522,7 @@ IBParticlesDEM<dim>::calculate_pp_contact_force(
                                         particle_two.omega,
                                         particle_two_properties,
                                         dt_dem);
+                  set_time_since_touch(normal_overlap, contact_info);
 
                   contact_force[particle_one.particle_id] -=
                     (normal_force + tangential_force);
@@ -1292,6 +1351,9 @@ IBParticlesDEM<dim>::calculate_force_model(
   contact_info.tangential_relative_velocity.push_back(
     tangential_relative_velocity);
   contact_info.tangential_displacement += tangential_relative_velocity * dt;
+  // Approach speed of the surfaces, used by the callers to estimate when they
+  // touched (see contact_onset_duration).
+  contact_info.normal_relative_velocity = normal_relative_velocity_value;
   if (periodic_offset.norm_square() != 0.)
     contact_info.tangential_displacement -=
       (contact_info.tangential_displacement * normal_unit_vector) *
@@ -1931,11 +1993,12 @@ IBParticlesDEM<dim>::integrate_particles_motion(const double dt,
                 }
               else if (contact_info.tangential_relative_velocity.size() > 0)
                 {
+                  // The contact started during this sub-step; see the
+                  // particle-particle case below.
                   contact_info.tangential_displacement =
                     previous_tangential_displacement +
-                    dt_dem *
-                      contact_info.tangential_relative_velocity
-                        [contact_info.tangential_relative_velocity.size()];
+                    contact_onset_duration(contact_info, dt_dem) *
+                      contact_info.tangential_relative_velocity.back();
                 }
               else
                 {
@@ -1991,9 +2054,16 @@ IBParticlesDEM<dim>::integrate_particles_motion(const double dt,
                   }
                 else if (contact_info.tangential_relative_velocity.size() > 0)
                   {
+                    // The contact started during this sub-step: the
+                    // surfaces slipped against each other only since they
+                    // touched. Integrating over the whole sub-step would give
+                    // an arbitrarily small first overlap a full sub-step of
+                    // tangential displacement, so the friction of the whole
+                    // contact would jump when its onset moves by a sub-step.
                     contact_info.tangential_displacement =
                       previous_tangential_displacement +
-                      dt_dem * contact_info.tangential_relative_velocity.back();
+                      contact_onset_duration(contact_info, dt_dem) *
+                        contact_info.tangential_relative_velocity.back();
                   }
                 else
                   {

@@ -14,6 +14,7 @@
 #include <deal.II/base/types.h>
 
 #include <iosfwd>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -82,6 +83,14 @@ public:
     Tensor<1, 3> rolling_resistance_spring_torque;
     std::vector<Tensor<1, 3>>
       tangential_relative_velocity; // keep each step of RK4 in memory
+    /**
+     * Time since the surfaces touched at the last force evaluation, i.e. the
+     * overlap divided by the approach speed (infinite when they are not
+     * approaching). Transient: used only for the sub-step in which a contact
+     * starts, to integrate the tangential displacement over the time actually
+     * spent in contact instead of the whole sub-step.
+     */
+    double time_since_touch = std::numeric_limits<double>::infinity();
   };
 
   /** @brief Struct is used to reduce the number of parameters passed in the function calculate_force_model.

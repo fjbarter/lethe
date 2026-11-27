@@ -1185,6 +1185,57 @@ private:
   /// Time step for which stencil_cell_hysteresis holds entries.
   unsigned int stencil_cell_hysteresis_step = numbers::invalid_unsigned_int;
 
+  /**
+   * Damping of the particle velocity update when the secant reports an
+   * uphill step (enabled with SHARP_VELOCITY_UPHILL_DAMPING=1).
+   *
+   * The velocity update v <- v - r / J uses the secant estimate of
+   * J = dr/dv. When the secant is uphill (J >= 0: the last correction
+   * increased the residual along its own direction), the previous step was
+   * too large for the actual response of the fluid. This happens to a light
+   * particle within a fraction of a cell of another surface, where the
+   * fluid force reacts more strongly to the velocity than the added mass of
+   * an isolated sphere predicts. Falling back to the isolated-sphere step
+   * then repeats the overshoot every other iteration, and the Newton
+   * iterations cycle or diverge. The signature of this overshoot is an
+   * uphill secant right after a regular (downhill) iteration; each such
+   * secant halves the scale of the fallback step of that particle for the
+   * rest of the time step. Consecutive uphill secants mean that something
+   * other than the velocity step changes the residual, so they do not
+   * shrink the step further. A particle in solid contact is not damped: its
+   * residual jumps with the contact impulse, which a smaller step cannot
+   * fix and which needs the full step to rebound. The fixed point (r = 0)
+   * is unchanged.
+   */
+  struct VelocityUphillDamping
+  {
+    /// Time step for which scale is valid.
+    unsigned int step = numbers::invalid_unsigned_int;
+    /// Scale of the fallback (added-mass) step, in [min_scale, 1].
+    double scale = 1.;
+    /// Whether the secant of the previous iteration was uphill.
+    bool previous_uphill = false;
+  };
+  std::vector<VelocityUphillDamping> velocity_uphill_damping;
+
+  // SHARP-TEMPORARY-DEBUG-TOP
+  /// How the last velocity update of each particle was made, for the
+  /// particle trace: raw secant / added-mass estimate (0 if none), the
+  /// kind of step (0 added mass, 1 accepted secant, 2 uphill secant
+  /// replaced by added mass, 3 secant out of bounds replaced by added mass)
+  /// and the step scale local_alpha.
+  struct VelocityUpdateTrace
+  {
+    double       secant_over_added_mass = 0.;
+    unsigned int kind                   = 0;
+    double       scale                  = 1.;
+  };
+  std::vector<VelocityUpdateTrace> velocity_update_trace;
+  // SHARP-TEMPORARY-DEBUG-BOTTOM
+
+  /// Smallest scale of the fallback velocity step.
+  static constexpr double velocity_uphill_damping_min_scale = 1. / 64.;
+
   // Special assembler of the cells inside an IB particle
   std::vector<std::shared_ptr<NavierStokesAssemblerBase<dim>>>
     assemblers_inside_ib;
