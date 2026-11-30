@@ -5,6 +5,7 @@
 #define lethe_sharp_ib_periodic_boundaries_h
 
 #include <core/boundary_conditions.h>
+#include <core/fluid_dynamics_boundary_conditions.h>
 #include <core/parameters_lagrangian.h>
 #include <core/shape.h>
 
@@ -65,7 +66,8 @@ public:
   void
   initialize(
     const Parameters::Lagrangian::BCDEM          &dem_boundary_conditions,
-    const BoundaryConditions::BoundaryConditions &cfd_boundary_conditions,
+    const BoundaryConditions::BoundaryConditions<
+      BoundaryConditions::FluidDynamicsBoundaryType> &cfd_boundary_conditions,
     const dealii::ConditionalOStream             &pcout);
 
   /**
@@ -194,8 +196,10 @@ private:
    * @return Parsed CFD periodic configuration.
    */
   PeriodicConfiguration
-  parse_cfd_periodic_configuration(const BoundaryConditions::BoundaryConditions
-                                     &cfd_boundary_conditions) const;
+  parse_cfd_periodic_configuration(
+    const BoundaryConditions::BoundaryConditions<
+      BoundaryConditions::FluidDynamicsBoundaryType> &cfd_boundary_conditions)
+    const;
 
   /**
    * @brief Validate that the DEM and CFD periodic configurations are both

@@ -573,7 +573,7 @@ FluidDynamicsSharp<dim>::generate_cut_cells_map()
                       if (sharp_ib_periodic_boundaries.is_periodic_enabled() &&
                           boundary_type != types.end() &&
                           boundary_type->second ==
-                            BoundaryConditions::BoundaryType::outlet)
+                            BoundaryConditions::FluidDynamicsBoundaryType::outlet)
                         continue;
                       face->get_dof_indices(local_face_dof_indices);
                       for (const auto &id : local_face_dof_indices)

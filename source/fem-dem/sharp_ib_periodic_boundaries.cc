@@ -21,7 +21,8 @@ template <int dim>
 void
 SharpIBPeriodicBoundaries<dim>::initialize(
   const Parameters::Lagrangian::BCDEM          &dem_boundary_conditions,
-  const BoundaryConditions::BoundaryConditions &cfd_boundary_conditions,
+  const BoundaryConditions::BoundaryConditions<
+    BoundaryConditions::FluidDynamicsBoundaryType> &cfd_boundary_conditions,
   const dealii::ConditionalOStream             &pcout)
 {
   // Fluid geometry and particle motion must use the same periodic pair.
@@ -88,7 +89,8 @@ SharpIBPeriodicBoundaries<dim>::parse_dem_periodic_configuration(
 template <int dim>
 typename SharpIBPeriodicBoundaries<dim>::PeriodicConfiguration
 SharpIBPeriodicBoundaries<dim>::parse_cfd_periodic_configuration(
-  const BoundaryConditions::BoundaryConditions &cfd_boundary_conditions) const
+  const BoundaryConditions::BoundaryConditions<
+    BoundaryConditions::FluidDynamicsBoundaryType> &cfd_boundary_conditions) const
 {
   PeriodicConfiguration parsed_configuration;
 
@@ -97,7 +99,7 @@ SharpIBPeriodicBoundaries<dim>::parse_cfd_periodic_configuration(
 
   for (const auto &[boundary_id, boundary_type] : cfd_boundary_conditions.type)
     {
-      if (boundary_type == BoundaryConditions::BoundaryType::periodic)
+      if (boundary_type == BoundaryConditions::FluidDynamicsBoundaryType::periodic)
         periodic_boundary_ids.push_back(boundary_id);
     }
 
