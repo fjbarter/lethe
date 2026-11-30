@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception OR LGPL-2.1-or-later
 
 // Compare seam interactions with the same physical pair in an interior frame.
+#include <core/fluid_dynamics_boundary_conditions.h>
 #include <core/parameters.h>
 #include <core/parameters_lagrangian.h>
 #include <core/shape.h>
@@ -37,9 +38,11 @@ void
 test()
 {
   Parameters::Lagrangian::BCDEM          dem;
-  BoundaryConditions::BoundaryConditions cfd;
+  BoundaryConditions::BoundaryConditions<
+    BoundaryConditions::FluidDynamicsBoundaryType>
+    cfd;
   dem.periodic_boundaries[0] = {.neighbor_id = 1, .direction = 0};
-  cfd.type[0]                = BoundaryConditions::BoundaryType::periodic;
+  cfd.type[0]                = BoundaryConditions::FluidDynamicsBoundaryType::periodic;
   cfd.periodic_boundaries[0] = {.neighbor_id = 1, .direction = 0};
   SharpIBPeriodicBoundaries<dim> helper;
   std::ostringstream             sink;
