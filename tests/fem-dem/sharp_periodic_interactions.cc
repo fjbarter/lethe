@@ -7,6 +7,7 @@
 #include <core/parameters_lagrangian.h>
 #include <core/shape.h>
 
+#include <../tests/fem-dem/ib_particles_dem_test_utilities.h>
 #include <fem-dem/ib_particles_dem.h>
 #include <fem-dem/sharp_ib_periodic_boundaries.h>
 
@@ -318,6 +319,92 @@ test()
           << std::endl;
 }
 
+/**
+ * @brief Check a collision across the seam during the DEM sub-steps.
+ *
+ * The contact candidates are searched once, before the sub-steps, as in the
+ * solver. During the sub-steps, the pair collides across the seam and one of
+ * the particles crosses it. The result must match the same collision away
+ * from the seam.
+ *
+ * @tparam dim Spatial dimension.
+ */
+template <int dim>
+void
+test_seam_collision()
+{
+  constexpr double radius = 0.03;
+  constexpr double gap    = 1e-3;
+  // Both particles move toward negative x and close the gap at 0.5, so the
+  // collision starts after 2e-3 and lasts about 1e-4.
+  constexpr double speed_one    = -10.;
+  constexpr double speed_two    = -9.5;
+  constexpr double duration     = 3e-3;
+  constexpr double tolerance    = 1e-10;
+  constexpr double position_one = 0.0205;
+
+  auto parameters =
+    make_ib_particles_parameters<dim>((dim == 2) ? "0; 0" : "0; 0; 0");
+  parameters->coupling_frequency = 2000;
+
+  Parameters::Lagrangian::BCDEM dem;
+  dem.periodic_boundaries[0] = {.neighbor_id = 1, .direction = 0};
+  auto walls = std::make_shared<Parameters::Lagrangian::FloatingWalls<dim>>();
+  auto boundaries = std::make_shared<Parameters::Lagrangian::BCDEM>(dem);
+
+  // Integrate the pair with particle two at position_two, in a domain of
+  // period period_length along x.
+  const auto collide = [&](const double position_two,
+                           const double period_length) {
+    Point<dim> one, two;
+    one[0] = position_one;
+    two[0] = position_two;
+    std::vector<IBParticle<dim>> particles{make_ib_sphere<dim>(0, radius, one),
+                                           make_ib_sphere<dim>(1, radius, two)};
+    particles[0].velocity[0] = speed_one;
+    particles[1].velocity[0] = speed_two;
+    for (auto &particle : particles)
+      particle.initialize_previous_solution();
+
+    Tensor<1, dim> offset;
+    offset[0] = period_length;
+    IBParticlesDEM<dim> ib_dem;
+    ib_dem.initialize(parameters, walls, boundaries, MPI_COMM_WORLD, particles);
+    ib_dem.set_periodic_offset(offset);
+    ib_dem.update_particles(particles, 0., true);
+    ib_dem.update_contact_candidates();
+    ib_dem.integrate_particles_motion(duration, 0., 0., 0., 0.);
+    return ib_dem.dem_particles;
+  };
+
+  // Particle two is behind the seam at x = 1, at the distance
+  // 2 * radius + gap from particle one through the seam.
+  const double seam_position_two = 1. + position_one - 2. * radius - gap;
+  const auto   seam              = collide(seam_position_two, 1.);
+  // The same pair in front of the seam, in a domain whose seam is far away.
+  const auto interior = collide(seam_position_two - 1., 10.);
+
+  AssertThrow(seam[0].solid_contact && seam[0].contact_impulsion.norm() > 0.,
+              ExcMessage("The collision across the seam was missed"));
+  AssertThrow(seam[0].position[0] < 0.,
+              ExcMessage("Particle one did not cross the seam"));
+  for (unsigned int i = 0; i < 2; ++i)
+    {
+      const double frame_shift = (i == 1) ? 1. : 0.;
+      AssertThrow(std::abs(seam[i].position[0] - frame_shift -
+                           interior[i].position[0]) < tolerance,
+                  ExcMessage("Position after the seam collision differs"));
+      AssertThrow((seam[i].velocity - interior[i].velocity).norm() < tolerance,
+                  ExcMessage("Velocity after the seam collision differs"));
+      AssertThrow(
+        (seam[i].contact_impulsion - interior[i].contact_impulsion).norm() <
+          tolerance,
+        ExcMessage("Contact impulsion of the seam collision differs"));
+    }
+  deallog << dim << "D: collision across the seam during the sub-steps OK"
+          << std::endl;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -325,4 +412,6 @@ main(int argc, char **argv)
   initlog();
   test<2>();
   test<3>();
+  test_seam_collision<2>();
+  test_seam_collision<3>();
 }

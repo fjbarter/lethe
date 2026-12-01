@@ -107,26 +107,40 @@ IBParticlesDEM<dim>::set_periodic_offset(const Tensor<1, dim> &offset)
 }
 
 template <int dim>
-std::unique_ptr<IBParticle<dim>>
-IBParticlesDEM<dim>::periodic_image(const IBParticle<dim> &particle,
+Tensor<1, dim>
+IBParticlesDEM<dim>::periodic_shift(const IBParticle<dim> &particle,
                                     const IBParticle<dim> &reference) const
 {
-  if (periodic_offset.norm_square() == 0.)
-    return nullptr;
   Tensor<1, dim> shift;
-  const auto     center = particle.shape->get_rotation_matrix() *
-                        point_nd_to_3d(particle.shape->bounding_box_center) +
-                      point_nd_to_3d(particle.position);
-  const auto reference_center =
-    reference.shape->get_rotation_matrix() *
-      point_nd_to_3d(reference.shape->bounding_box_center) +
-    point_nd_to_3d(reference.position);
+  if (periodic_offset.norm_square() == 0.)
+    return shift;
+  // Center of the bounding box of a particle. When it is the origin of the
+  // shape frame, as for a sphere, the center is the position of the particle
+  // and the rotation is skipped.
+  const auto bounding_box_center = [](const IBParticle<dim> &p) {
+    Point<3> center = point_nd_to_3d(p.position);
+    if (p.shape->bounding_box_center.norm_square() != 0.)
+      center += p.shape->get_rotation_matrix() *
+                point_nd_to_3d(p.shape->bounding_box_center);
+    return center;
+  };
+  const Point<3> center           = bounding_box_center(particle);
+  const Point<3> reference_center = bounding_box_center(reference);
   for (int d = 0; d < dim; ++d)
     if (periodic_offset[d] > 0.)
       shift[d] =
         -std::floor((center[d] - reference_center[d]) / periodic_offset[d] +
                     0.5) *
         periodic_offset[d];
+  return shift;
+}
+
+template <int dim>
+std::unique_ptr<IBParticle<dim>>
+IBParticlesDEM<dim>::periodic_image(const IBParticle<dim> &particle,
+                                    const IBParticle<dim> &reference) const
+{
+  const Tensor<1, dim> shift = periodic_shift(particle, reference);
   if (shift.norm_square() == 0.)
     return nullptr;
 
@@ -305,10 +319,15 @@ IBParticlesDEM<dim>::update_contact_candidates()
                         ExcMessage(
                           "Periodic Sharp contact requires the sum of the projected bounding-box half widths to be less than half the period."));
                     }
-              auto  image = periodic_image(primary_particle_two, particle_one);
-              auto &particle_two = image ? *image : primary_particle_two;
-              const Point<dim> particle_two_location = particle_two.position;
-              double           distance =
+              // The distance is measured to the closest periodic image of
+              // particle two. Its geometry is not copied: the image is the
+              // primary geometry translated by the periodic shift.
+              const auto          &particle_two = primary_particle_two;
+              const Tensor<1, dim> shift =
+                periodic_shift(particle_two, particle_one);
+              const Point<dim> particle_two_location =
+                particle_two.position + shift;
+              double distance =
                 (particle_one_location - particle_two_location).norm();
               if (typeid(*particle_one.shape) == typeid(Sphere<dim>) &&
                   typeid(*particle_two.shape) == typeid(Sphere<dim>))
@@ -319,7 +338,8 @@ IBParticlesDEM<dim>::update_contact_candidates()
               else if (typeid(*particle_one.shape) == typeid(Sphere<dim>) &&
                        typeid(*particle_two.shape) != typeid(Sphere<dim>))
                 {
-                  distance = particle_two.shape->value(particle_one_location);
+                  distance = particle_two.shape->value(
+                    Point<dim>(particle_one_location - shift));
                 }
               else if (typeid(*particle_one.shape) != typeid(Sphere<dim>) &&
                        typeid(*particle_two.shape) == typeid(Sphere<dim>))
@@ -335,7 +355,7 @@ IBParticlesDEM<dim>::update_contact_candidates()
                               (particle_two.shape->get_rotation_matrix() *
                                  point_nd_to_3d(
                                    particle_two.shape->bounding_box_center) +
-                               point_nd_to_3d(particle_two.position)))
+                               point_nd_to_3d(particle_two_location)))
                                .norm();
                 }
 
@@ -378,8 +398,35 @@ IBParticlesDEM<dim>::calculate_pp_contact_force(
           const unsigned int particle_contact_id =
             *particle_contact_candidates_id;
 
-          auto image =
-            periodic_image(dem_particles[particle_contact_id], particle_one);
+          // Most candidates are not in contact. For two spheres, the distance
+          // between their surfaces is computed as in Sphere::distance_to_shape
+          // without copying the periodic image of particle two. If it is not
+          // negative, the pair is not in contact and only its contact history
+          // is erased, as in the general case below. The contact point is not
+          // stored since the sphere contact routine does not use it.
+          const auto &primary_particle_two = dem_particles[particle_contact_id];
+          if (particle_one.particle_id < primary_particle_two.particle_id &&
+              typeid(*particle_one.shape) == typeid(Sphere<dim>) &&
+              typeid(*primary_particle_two.shape) == typeid(Sphere<dim>))
+            {
+              const Point<dim> particle_two_image_position =
+                primary_particle_two.position +
+                periodic_shift(primary_particle_two, particle_one);
+              const double distance =
+                (particle_two_image_position -
+                 particle_one.shape->get_position())
+                  .norm() -
+                particle_one.shape->effective_radius -
+                primary_particle_two.shape->effective_radius;
+              if (distance >= 0.)
+                {
+                  pp_contact_map[particle_one.particle_id].erase(
+                    primary_particle_two.particle_id);
+                  continue;
+                }
+            }
+
+          auto  image = periodic_image(primary_particle_two, particle_one);
           auto &particle_two =
             image ? *image : dem_particles[particle_contact_id];
           if (particle_one.particle_id < particle_two.particle_id)
@@ -1552,10 +1599,11 @@ IBParticlesDEM<dim>::integrate_particles_motion(const double dt,
           // the sub-step and the fourth one at its end.
           const double next_stage_dt = (step < 2) ? 0.5 * dt_dem : dt_dem;
 
-          // Refresh seam candidates at each RK stage, including crossings
-          // occurring within the DEM substeps.
-          if (periodic_offset.norm_square() != 0.)
-            update_contact_candidates();
+          // The contact candidates are not searched again here. They are
+          // searched at the start of the CFD time step, within a radius much
+          // larger than the distance a particle travels in one time step, and
+          // the periodic image of each pair is selected again at every force
+          // evaluation, so a seam crossing within the sub-steps is handled.
 
           // Calculate particle-particle and particle-wall contact force
           calculate_pp_contact_force(contact_dt, contact_force, contact_torque);

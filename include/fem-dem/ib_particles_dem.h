@@ -329,6 +329,25 @@ public:
 
 private:
   /**
+   * @brief Return the periodic translation that brings @p particle to its
+   * image closest to @p reference.
+   *
+   * The distance between images is measured between the centers of the
+   * bounding boxes of the particles. No geometry is copied, so this is cheap
+   * enough to be evaluated for every pair of particles.
+   *
+   * @param[in] particle Particle whose image is required.
+   * @param[in] reference Other particle whose bounding-box center defines the
+   * frame.
+   *
+   * @return The translation, which is zero when the domain is not periodic or
+   * when the primary geometry is the closest image.
+   */
+  Tensor<1, dim>
+  periodic_shift(const IBParticle<dim> &particle,
+                 const IBParticle<dim> &reference) const;
+
+  /**
    * @brief Make a translated geometry copy for the closest periodic image.
    * @param particle Particle whose image is required.
    * @param reference Other particle whose bounding-box center defines the frame.

@@ -1,3 +1,5 @@
 
 DEAL::2D: normalization, contact, history and lubrication OK
 DEAL::3D: normalization, contact, history and lubrication OK
+DEAL::2D: collision across the seam during the sub-steps OK
+DEAL::3D: collision across the seam during the sub-steps OK
