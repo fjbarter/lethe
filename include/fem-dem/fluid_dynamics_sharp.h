@@ -28,7 +28,10 @@
 
 #include <deal.II/particles/particle_handler.h>
 
+#include <boost/signals2/connection.hpp>
+
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -1269,6 +1272,33 @@ private:
   // Translation applied to the current motion iterate. History remains in the
   // last accepted frame until finish_time_step_particles() accepts this shift.
   std::vector<Tensor<1, dim>> particle_position_wrap;
+
+  /**
+   * @brief Return whether @p point lies in the mesh. The search starts from
+   * the cell found for the same particle at the previous call, then its face
+   * neighbours and their face neighbours, which covers the cells sharing a
+   * vertex with it on a hexahedral mesh. Only if the point is in none of them
+   * does it fall back to LetheGridTools::find_cell_around_point_with_tree,
+   * which loops over every coarse cell: with a fine coarse mesh, calling it for
+   * every particle at every Newton iteration cost seconds.
+   *
+   * @param[in] particle_index Index of the particle, whose last cell is kept.
+   * @param[in] point Point to locate, already wrapped into the periodic
+   * domain.
+   *
+   * @return True if a cell of the mesh contains @p point.
+   */
+  bool
+  particle_point_is_in_domain(const unsigned int particle_index,
+                              const Point<dim>  &point);
+
+  // Cell that contained each particle at the last domain check, the starting
+  // point of the next search. Cleared whenever the mesh changes.
+  std::vector<std::optional<typename DoFHandler<dim>::active_cell_iterator>>
+    particle_domain_cells;
+
+  // Clears particle_domain_cells when the triangulation changes.
+  boost::signals2::scoped_connection particle_domain_cells_reset;
 
   /**
    * @brief Conservative radius enclosing the shape about its reference point.

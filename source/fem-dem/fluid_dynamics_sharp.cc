@@ -61,7 +61,10 @@ FluidDynamicsSharp<dim>::FluidDynamicsSharp(
   , cfd_dem_parameters(p_nsparam)
   , all_spheres(true)
   , combined_shapes()
-{}
+{
+  particle_domain_cells_reset = this->triangulation->signals.any_change.connect(
+    [this]() { particle_domain_cells.clear(); });
+}
 
 template <int dim>
 FluidDynamicsSharp<dim>::~FluidDynamicsSharp() = default;
@@ -3110,16 +3113,7 @@ FluidDynamicsSharp<dim>::integrate_particles()
 
               // Check if the particle is in the domain. Throw an error if it's
               // the case.
-              try
-                {
-                  const auto &cell =
-                    LetheGridTools::find_cell_around_point_with_tree(
-                      *this->dof_handler,
-                      domain_position,
-                      sharp_ib_periodic_boundaries.is_periodic_enabled());
-                  (void)cell;
-                }
-              catch (...)
+              if (!particle_point_is_in_domain(p, domain_position))
                 {
                   this->pcout
                     << "particle " << p
@@ -6885,6 +6879,69 @@ FluidDynamicsSharp<dim>::get_periodic_shift_for_particle_frame(
                 "The periodic shift used during cut-cell classification must "
                 "be available during assembly and force evaluation."));
   return Tensor<1, dim>();
+}
+
+
+template <int dim>
+bool
+FluidDynamicsSharp<dim>::particle_point_is_in_domain(
+  const unsigned int particle_index,
+  const Point<dim>  &point)
+{
+  using active_cell_iterator =
+    typename DoFHandler<dim>::active_cell_iterator;
+
+  if (particle_domain_cells.size() != particles.size())
+    particle_domain_cells.assign(particles.size(), std::nullopt);
+  std::optional<active_cell_iterator> &last_cell =
+    particle_domain_cells[particle_index];
+
+  // A particle moves a small fraction of a cell between two calls, so it is
+  // nearly always in its last cell or in a cell sharing a vertex with it.
+  // Every cell of a p::d::Triangulation exists on every process (as an
+  // artificial cell away from the owned ones), so this works on all of them.
+  if (last_cell)
+    {
+      std::vector<active_cell_iterator> ring = {*last_cell};
+      std::vector<active_cell_iterator> visited;
+      constexpr unsigned int            n_rings = 2;
+      for (unsigned int r = 0; r <= n_rings; ++r)
+        {
+          std::vector<active_cell_iterator> next_ring;
+          for (const auto &cell : ring)
+            {
+              if (std::find(visited.begin(), visited.end(), cell) !=
+                  visited.end())
+                continue;
+              visited.push_back(cell);
+              if (cell->point_inside(point))
+                {
+                  last_cell = cell;
+                  return true;
+                }
+              if (r == n_rings)
+                continue;
+              for (const unsigned int f : cell->face_indices())
+                if (!cell->at_boundary(f) && cell->neighbor(f)->is_active())
+                  next_ring.emplace_back(cell->neighbor(f));
+            }
+          ring = std::move(next_ring);
+        }
+    }
+
+  try
+    {
+      last_cell = LetheGridTools::find_cell_around_point_with_tree(
+        *this->dof_handler,
+        point,
+        sharp_ib_periodic_boundaries.is_periodic_enabled());
+      return true;
+    }
+  catch (...)
+    {
+      last_cell.reset();
+      return false;
+    }
 }
 
 
