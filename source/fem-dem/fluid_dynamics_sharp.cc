@@ -263,6 +263,213 @@ FluidDynamicsSharp<dim>::debug_trace_particles()
       this->pcout << trace.str() << std::endl;
     }
 }
+
+template <int dim>
+void
+FluidDynamicsSharp<dim>::debug_check_system_matrix()
+{
+  const char *check_env = std::getenv("SHARP_DEBUG_MATRIX_CHECK");
+  if (check_env == nullptr)
+    return;
+
+  // A row whose |diagonal| is below this fraction of its largest |entry| is
+  // counted as having a tiny diagonal. A value below 1 in the variable
+  // replaces the default, e.g. SHARP_DEBUG_MATRIX_CHECK=1e-3.
+  constexpr double default_tiny_diagonal_ratio = 1e-8;
+  const double     requested_ratio             = std::atof(check_env);
+  const double     tiny_diagonal_ratio =
+    (requested_ratio > 0. && requested_ratio < 1.) ?
+          requested_ratio :
+          default_tiny_diagonal_ratio;
+  constexpr unsigned int n_worst_rows = 5;
+
+  // Diagonal ratio of a row, -1 if the row or its right-hand side is not
+  // finite, so that these rows come first.
+  struct RowCheck
+  {
+    double                  ratio;
+    double                  diagonal;
+    double                  row_max;
+    types::global_dof_index row;
+  };
+  const auto by_ratio = [](const RowCheck &a, const RowCheck &b) {
+    return a.ratio < b.ratio;
+  };
+  std::vector<RowCheck> worst;
+  unsigned int          n_nonfinite = 0, n_zero_diagonal = 0, n_tiny = 0;
+
+  for (const auto row : this->locally_owned_dofs)
+    {
+      double diagonal = 0., row_max = 0.;
+      bool   finite = std::isfinite(this->system_rhs(row));
+      for (auto entry = this->system_matrix.begin(row);
+           entry != this->system_matrix.end(row);
+           ++entry)
+        {
+          const double value = entry->value();
+          if (!std::isfinite(value))
+            finite = false;
+          else
+            row_max = std::max(row_max, std::abs(value));
+          if (entry->column() == row)
+            diagonal = value;
+        }
+      const double ratio = row_max > 0. ? std::abs(diagonal) / row_max : 0.;
+      if (!finite)
+        ++n_nonfinite;
+      else if (diagonal == 0.)
+        ++n_zero_diagonal;
+      else if (ratio < tiny_diagonal_ratio)
+        ++n_tiny;
+      worst.push_back({finite ? ratio : -1., diagonal, row_max, row});
+      if (worst.size() > 4 * n_worst_rows)
+        {
+          std::nth_element(worst.begin(),
+                           worst.begin() + n_worst_rows,
+                           worst.end(),
+                           by_ratio);
+          worst.resize(n_worst_rows);
+        }
+    }
+  std::sort(worst.begin(), worst.end(), by_ratio);
+  if (worst.size() > n_worst_rows)
+    worst.resize(n_worst_rows);
+
+  // Locate the DoFs of the local worst rows: position and component from a
+  // locally owned cell holding them, cut state of that cell, and the two
+  // particles with the smallest level set there.
+  constexpr unsigned int n_fields = 15;
+  std::vector<std::vector<double>> local_reports;
+  {
+    std::map<types::global_dof_index, unsigned int> wanted;
+    for (unsigned int w = 0; w < worst.size(); ++w)
+      wanted[worst[w].row] = w;
+    std::vector<bool> located(worst.size(), false);
+    local_reports.assign(worst.size(), std::vector<double>(n_fields, -1.));
+    std::vector<types::global_dof_index> dof_indices(
+      this->fe->n_dofs_per_cell());
+    const auto &unit_support_points = this->fe->get_unit_support_points();
+    for (const auto &cell : this->dof_handler->active_cell_iterators())
+      {
+        if (!cell->is_locally_owned())
+          continue;
+        cell->get_dof_indices(dof_indices);
+        for (unsigned int i = 0; i < dof_indices.size(); ++i)
+          {
+            const auto found = wanted.find(dof_indices[i]);
+            if (found == wanted.end() || located[found->second])
+              continue;
+            const unsigned int w = found->second;
+            located[w]           = true;
+            const Point<dim>   point =
+              this->mapping->transform_unit_to_real_cell(
+                cell, unit_support_points[i]);
+            auto &report = local_reports[w];
+            report[0]    = worst[w].ratio;
+            report[1]    = worst[w].diagonal;
+            report[2]    = worst[w].row_max;
+            report[3]    = static_cast<double>(worst[w].row);
+            for (unsigned int d = 0; d < dim; ++d)
+              report[4 + d] = point[d];
+            report[7] = this->fe->system_to_component_index(i).first;
+            const auto cut = cut_cells_map.find(cell);
+            report[8] =
+              (cut != cut_cells_map.end() && cut->second.is_cut) ? 1. : 0.;
+            report[9] = cut != cut_cells_map.end() ?
+                          cut->second.primary_particle_id :
+                          -1.;
+            // Two smallest level sets (not periodic-aware).
+            double       best_levelset[2] = {DBL_MAX, DBL_MAX};
+            unsigned int best_particle[2] = {0, 0};
+            for (unsigned int p = 0; p < particles.size(); ++p)
+              {
+                const double levelset = particles[p].get_levelset(point);
+                if (levelset < best_levelset[0])
+                  {
+                    best_levelset[1] = best_levelset[0];
+                    best_particle[1] = best_particle[0];
+                    best_levelset[0] = levelset;
+                    best_particle[0] = p;
+                  }
+                else if (levelset < best_levelset[1])
+                  {
+                    best_levelset[1] = levelset;
+                    best_particle[1] = p;
+                  }
+              }
+            report[10] = best_particle[0];
+            report[11] = best_levelset[0];
+            report[12] = best_particle[1];
+            report[13] = best_levelset[1];
+            report[14] = Utilities::MPI::this_mpi_process(
+              this->mpi_communicator);
+          }
+      }
+    for (unsigned int w = 0; w < worst.size(); ++w)
+      if (!located[w])
+        {
+          local_reports[w][0] = worst[w].ratio;
+          local_reports[w][1] = worst[w].diagonal;
+          local_reports[w][2] = worst[w].row_max;
+          local_reports[w][3] = static_cast<double>(worst[w].row);
+        }
+  }
+
+  const unsigned int global_nonfinite =
+    Utilities::MPI::sum(n_nonfinite, this->mpi_communicator);
+  const unsigned int global_zero_diagonal =
+    Utilities::MPI::sum(n_zero_diagonal, this->mpi_communicator);
+  const unsigned int global_tiny =
+    Utilities::MPI::sum(n_tiny, this->mpi_communicator);
+  const auto gathered =
+    Utilities::MPI::all_gather(this->mpi_communicator, local_reports);
+
+  std::vector<std::vector<double>> reports;
+  for (const auto &process_reports : gathered)
+    reports.insert(reports.end(),
+                   process_reports.begin(),
+                   process_reports.end());
+  std::sort(reports.begin(),
+            reports.end(),
+            [](const std::vector<double> &a, const std::vector<double> &b) {
+              return a[0] < b[0];
+            });
+  if (reports.size() > n_worst_rows)
+    reports.resize(n_worst_rows);
+
+  std::ostringstream summary;
+  summary << std::scientific << std::setprecision(4)
+          << "[SHARP-TEMP] matrix_check step="
+          << this->simulation_control->get_iteration_number()
+          << " newton=" << this->get_current_newton_iteration()
+          << " nonfinite_rows=" << global_nonfinite
+          << " zero_diagonal_rows=" << global_zero_diagonal
+          << " tiny_diagonal_rows=" << global_tiny << " min_diagonal_ratio="
+          << (reports.empty() ? 0. : reports[0][0]);
+  this->pcout << summary.str() << std::endl;
+
+  // Details only when something looks wrong.
+  if (global_nonfinite + global_zero_diagonal + global_tiny == 0)
+    return;
+  for (const auto &report : reports)
+    {
+      std::ostringstream line;
+      line << std::scientific << std::setprecision(4)
+           << "[SHARP-TEMP]   matrix_row ratio=" << report[0]
+           << " diagonal=" << report[1] << " row_max=" << report[2]
+           << " dof=" << static_cast<types::global_dof_index>(report[3])
+           << " point=" << report[4] << "," << report[5] << "," << report[6]
+           << " component=" << static_cast<int>(report[7])
+           << " cell_cut=" << static_cast<int>(report[8])
+           << " primary_particle=" << static_cast<int>(report[9])
+           << " nearest=" << static_cast<int>(report[10])
+           << " phi=" << report[11]
+           << " second=" << static_cast<int>(report[12])
+           << " phi2=" << report[13]
+           << " rank=" << static_cast<int>(report[14]);
+      this->pcout << line.str() << std::endl;
+    }
+}
 // SHARP-TEMPORARY-DEBUG-BOTTOM
 
 

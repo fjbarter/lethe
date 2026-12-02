@@ -217,6 +217,9 @@ private:
     this->FluidDynamicsMatrixBased<dim>::assemble_system_matrix();
 
     sharp_edge();
+    // SHARP-TEMPORARY-DEBUG-TOP
+    debug_check_system_matrix();
+    // SHARP-TEMPORARY-DEBUG-BOTTOM
   }
 
 
@@ -552,6 +555,19 @@ private:
    */
   void
   debug_trace_particles();
+
+  /**
+   * @brief When SHARP_DEBUG_MATRIX_CHECK is set, check the assembled system
+   * before the linear solve and print one summary line: the number of rows
+   * with a non-finite entry or right-hand side, with no (zero) diagonal, and
+   * with a diagonal tiny compared to the largest entry of the row. ILU(0)
+   * divides by the diagonals, so such rows can make GMRES break down. The rows
+   * with the smallest diagonal ratio are printed with the position and
+   * component of their DoF, the cut state of their cell and the two closest
+   * particles.
+   */
+  void
+  debug_check_system_matrix();
 
   /// Per-point record kept for points within two bands of a surface.
   struct DebugClassificationRecord
