@@ -9,6 +9,7 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 
 
@@ -216,9 +217,12 @@ SimulationControl::save(const std::string &prefix)
   std::ofstream output(filename.c_str());
   output << "Simulation control" << std::endl;
 
-  // We set the precision to 17. If the time-step is significantly smaller then
-  // the end time of the simulation, round off errors can become problematic.
-  output << std::fixed << std::setprecision(17);
+  // Write every value with enough significant digits to read it back exactly,
+  // so that a restarted simulation uses the same time steps, BDF coefficients
+  // and time as an uninterrupted one. A fixed number of decimals would keep
+  // only about 12 significant digits of a time step of 1e-6.
+  output << std::scientific
+         << std::setprecision(std::numeric_limits<double>::max_digits10);
 
   for (unsigned int i = 0; i < time_step_vector.size(); ++i)
     output << "dt_" << i << " " << time_step_vector[i] << std::endl;

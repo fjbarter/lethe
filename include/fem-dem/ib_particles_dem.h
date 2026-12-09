@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <string>
 #include <vector>
 
 using namespace dealii;
@@ -67,6 +68,24 @@ public:
     {
       archive &tangential_displacement;
       archive &rolling_resistance_spring_torque;
+    }
+
+    /**
+     * @brief Write or read every field of the contact, transient ones
+     * included, for a restart that continues exactly as an uninterrupted run.
+     *
+     * @tparam Archive Boost input or output archive.
+     *
+     * @param[in,out] archive Archive to write to or read from.
+     */
+    template <class Archive>
+    void
+    serialize_full_state(Archive &archive)
+    {
+      archive &tangential_displacement_limit &normal_vector &contact_point;
+      archive &normal_overlap               &normal_relative_velocity;
+      archive &tangential_displacement      &rolling_resistance_spring_torque;
+      archive &tangential_relative_velocity &time_since_touch;
     }
 
     /** @brief Project the spring onto the contact tangent and cap its magnitude. */
@@ -146,6 +165,26 @@ public:
    */
   void
   read_contact_history(std::istream &input);
+
+  /**
+   * @brief Pack the DEM state that carries over from one time step to the
+   * next (particle-particle and particle-wall contact histories, every field
+   * included, and the contact candidates) into a binary string, for a restart
+   * that continues exactly as an uninterrupted run.
+   *
+   * @return The packed state, to be passed to unpack_restart_state().
+   */
+  std::string
+  pack_restart_state() const;
+
+  /**
+   * @brief Restore the state packed by pack_restart_state(). Call it after
+   * initialize() and update_contact_candidates(), whose results it replaces.
+   *
+   * @param[in] state String returned by pack_restart_state().
+   */
+  void
+  unpack_restart_state(const std::string &state);
 
   /**
    * @brief Updates the boundary cells that are contact candidates for each of the

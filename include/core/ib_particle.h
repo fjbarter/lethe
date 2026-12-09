@@ -267,6 +267,41 @@ public:
   load_data_from_file();
 
   /**
+   * @brief Write or read the time-dependent state of the particle (its
+   * kinematics and their history, the fluid forces and torques, the impulses,
+   * the iteration history of the coupling and the rotation matrix) through a
+   * boost archive, without rounding. This is the state needed for a restarted
+   * simulation to continue exactly as an uninterrupted one. The material
+   * properties and the shape are not included: they come from the parameter
+   * or particle file. After reading, call set_position() and
+   * set_orientation() to update the shape, then restore the rotation matrix,
+   * which set_orientation() recomputes.
+   *
+   * @tparam Archive Boost input or output archive.
+   *
+   * @param[in,out] archive Archive to write to or read from.
+   */
+  template <class Archive>
+  void
+  serialize_state(Archive &archive)
+  {
+    archive &position &previous_positions;
+    archive &velocity &previous_velocity &velocity_iter
+                                                &previous_velocity_residual;
+    archive &orientation &previous_orientation  &rotation_matrix;
+    archive &omega &previous_omega &omega_iter  &previous_omega_residual;
+    archive &fluid_forces &fluid_viscous_forces &fluid_pressure_forces;
+    archive &previous_fluid_forces &previous_fluid_viscous_forces
+                                          &previous_fluid_pressure_forces;
+    archive &fluid_torque                 &previous_fluid_torque;
+    archive &impulsion &contact_impulsion &impulsion_iter;
+    archive &omega_impulsion &omega_contact_impulsion &omega_impulsion_iter;
+    archive                                           &solid_contact;
+    archive &residual_velocity                        &residual_omega;
+    archive &previous_local_alpha_velocity &previous_local_alpha_omega;
+  }
+
+  /**
    * @brief Unique identification number.
    */
   unsigned int particle_id;

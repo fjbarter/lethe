@@ -37,11 +37,17 @@
 #include <deal.II/lac/full_matrix.h>
 #include <deal.II/lac/sparsity_tools.h>
 
+#include <boost/archive/binary_iarchive.hpp>
+#include <boost/archive/binary_oarchive.hpp>
+#include <boost/serialization/string.hpp>
+#include <boost/serialization/utility.hpp>
+#include <boost/serialization/vector.hpp>
 #include <boost/signals2/connection.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <fstream>
 #include <limits>
 #include <numbers>
 #include <stdexcept>
@@ -5591,6 +5597,137 @@ FluidDynamicsSharp<dim>::write_checkpoint()
       // Write the table in the checkpoint file.
       particles_information_table.write_text(output);
     }
+
+  // The table above is rounded and misses part of the state; this file holds
+  // all of it, exactly.
+  write_exact_restart_state(this->get_checkpoint_prefix() + ".ib_state");
+}
+
+template <int dim>
+void
+FluidDynamicsSharp<dim>::write_exact_restart_state(const std::string &filename)
+{
+  // State owned by each rank: the sign-hysteresis memory of its points and
+  // the particle chosen for its overconstrained cells.
+  std::ostringstream rank_stream;
+  {
+    boost::archive::binary_oarchive archive(rank_stream);
+    const auto hysteresis_entries = sign_hysteresis.get_usable_memory();
+    archive << hysteresis_entries;
+    std::vector<std::pair<std::string, unsigned int>> overconstrained_choices;
+    overconstrained_choices.reserve(overconstrained_previous_particle.size());
+    for (const auto &[cell_id, particle_id] : overconstrained_previous_particle)
+      overconstrained_choices.emplace_back(cell_id.to_string(), particle_id);
+    archive << overconstrained_choices;
+  }
+  const std::vector<std::string> rank_states =
+    Utilities::MPI::gather(this->mpi_communicator, rank_stream.str(), 0);
+
+  if (Utilities::MPI::this_mpi_process(this->mpi_communicator) != 0)
+    return;
+
+  std::ofstream output(filename, std::ios::binary);
+  AssertThrow(output,
+              ExcMessage("Cannot write the Sharp-IB restart state file " +
+                         filename + "."));
+  boost::archive::binary_oarchive archive(output);
+  const unsigned int              n_processes =
+    Utilities::MPI::n_mpi_processes(this->mpi_communicator);
+  const unsigned int n_particles = particles.size();
+  archive << exact_restart_state_version << n_processes << n_particles;
+  // The particles and the DEM are identical on every rank.
+  for (auto &particle : particles)
+    particle.serialize_state(archive);
+  const std::string dem_state = ib_dem.pack_restart_state();
+  archive << dem_state << rank_states;
+}
+
+template <int dim>
+bool
+FluidDynamicsSharp<dim>::read_exact_restart_state(const std::string &filename,
+                                                  std::string       &dem_state)
+{
+  bool file_exists = false;
+  if (Utilities::MPI::this_mpi_process(this->mpi_communicator) == 0)
+    file_exists = std::ifstream(filename).good();
+  file_exists =
+    Utilities::MPI::broadcast(this->mpi_communicator, file_exists, 0);
+  // Checkpoints of older versions have no such file: the particles are then
+  // restored from the rounded text table only.
+  if (!file_exists)
+    return false;
+
+  std::ifstream input(filename, std::ios::binary);
+  AssertThrow(input,
+              ExcMessage("Cannot read the Sharp-IB restart state file " +
+                         filename + "."));
+  boost::archive::binary_iarchive archive(input);
+  unsigned int                    version     = 0;
+  unsigned int                    n_processes = 0;
+  unsigned int                    n_particles = 0;
+  archive >> version >> n_processes >> n_particles;
+  AssertThrow(version == exact_restart_state_version,
+              ExcMessage("The Sharp-IB restart state file " + filename +
+                         " has format version " + std::to_string(version) +
+                         ", but this version of Lethe reads version " +
+                         std::to_string(exact_restart_state_version) + "."));
+  AssertThrow(n_particles == particles.size(),
+              ExcMessage("The Sharp-IB restart state file " + filename +
+                         " holds " + std::to_string(n_particles) +
+                         " particles, but the simulation has " +
+                         std::to_string(particles.size()) +
+                         ". Restart with the particles of the checkpointed "
+                         "simulation."));
+
+  for (auto &particle : particles)
+    {
+      particle.serialize_state(archive);
+      // set_orientation() recomputes the rotation matrix from the angles;
+      // keep the one of the uninterrupted run.
+      const Tensor<2, 3> rotation_matrix = particle.rotation_matrix;
+      particle.set_position(particle.position);
+      particle.set_orientation(particle.orientation);
+      particle.rotation_matrix = rotation_matrix;
+    }
+
+  std::vector<std::string> rank_states;
+  archive >> dem_state >> rank_states;
+
+  // On the same number of processes, the mesh is partitioned as before, so
+  // each rank takes back its own state. Otherwise the union of all states is
+  // the best approximation: the restart is then not exact.
+  const unsigned int this_process =
+    Utilities::MPI::this_mpi_process(this->mpi_communicator);
+  const bool same_partition =
+    n_processes == Utilities::MPI::n_mpi_processes(this->mpi_communicator);
+  if (!same_partition)
+    this->pcout << "Warning: the Sharp-IB checkpoint was written with "
+                << n_processes
+                << " MPI processes. Restart with the same number for the "
+                   "restarted simulation to be identical to an uninterrupted "
+                   "one."
+                << std::endl;
+
+  std::vector<typename SharpIBSignHysteresis<dim>::SavedEntry>
+    hysteresis_entries;
+  overconstrained_previous_particle.clear();
+  for (unsigned int rank = 0; rank < rank_states.size(); ++rank)
+    {
+      if (same_partition && rank != this_process)
+        continue;
+      std::istringstream              rank_stream(rank_states[rank]);
+      boost::archive::binary_iarchive rank_archive(rank_stream);
+      std::vector<typename SharpIBSignHysteresis<dim>::SavedEntry> entries;
+      std::vector<std::pair<std::string, unsigned int>> overconstrained_choices;
+      rank_archive >> entries >> overconstrained_choices;
+      hysteresis_entries.insert(hysteresis_entries.end(),
+                                entries.begin(),
+                                entries.end());
+      for (const auto &[cell_id, particle_id] : overconstrained_choices)
+        overconstrained_previous_particle.emplace(CellId(cell_id), particle_id);
+    }
+  sign_hysteresis.set_memory(hysteresis_entries);
+  return true;
 }
 
 template <int dim>
@@ -5794,6 +5931,12 @@ FluidDynamicsSharp<dim>::read_checkpoint()
             }
         }
     }
+  // Replace the rounded values of the table by the exact state, when the
+  // checkpoint has it.
+  std::string dem_state;
+  const bool  exact_state_restored =
+    read_exact_restart_state(prefix + ".ib_state", dem_state);
+
   // Check if particles are spheres
   check_whether_all_particles_are_sphere();
 
@@ -5815,13 +5958,22 @@ FluidDynamicsSharp<dim>::read_checkpoint()
         ib_dem.read_contact_history(contacts_input);
     }
   ib_dem.update_contact_candidates();
-  // Finish the time step of the particles.
-  for (unsigned int p_i = 0; p_i < particles.size(); ++p_i)
+  if (exact_state_restored)
     {
-      particles[p_i].velocity_iter        = particles[p_i].velocity;
-      particles[p_i].impulsion_iter       = particles[p_i].impulsion;
-      particles[p_i].omega_iter           = particles[p_i].omega;
-      particles[p_i].omega_impulsion_iter = particles[p_i].omega_impulsion;
+      // The exact contact histories and the candidates of the last contact
+      // search replace those rebuilt above.
+      ib_dem.unpack_restart_state(dem_state);
+    }
+  else
+    {
+      // Finish the time step of the particles.
+      for (unsigned int p_i = 0; p_i < particles.size(); ++p_i)
+        {
+          particles[p_i].velocity_iter        = particles[p_i].velocity;
+          particles[p_i].impulsion_iter       = particles[p_i].impulsion;
+          particles[p_i].omega_iter           = particles[p_i].omega;
+          particles[p_i].omega_impulsion_iter = particles[p_i].omega_impulsion;
+        }
     }
   // Finish the time step of the particle.
 

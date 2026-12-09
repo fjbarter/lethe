@@ -1,0 +1,15 @@
+
+DEAL::dim = 2
+DEAL::Before checkpoint: ooio
+DEAL::Before checkpoint: ooio
+DEAL::Entries written: 3
+DEAL::After checkpoint: uninterrupted ooio, restored ooio (identical), without memory iioo
+DEAL::After checkpoint: uninterrupted ooio, restored ooio (identical), without memory iioo
+DEAL::After checkpoint: uninterrupted iooi, restored iooi (identical), without memory iooi
+DEAL::dim = 3
+DEAL::Before checkpoint: ooio
+DEAL::Before checkpoint: ooio
+DEAL::Entries written: 3
+DEAL::After checkpoint: uninterrupted ooio, restored ooio (identical), without memory iioo
+DEAL::After checkpoint: uninterrupted ooio, restored ooio (identical), without memory iioo
+DEAL::After checkpoint: uninterrupted iooi, restored iooi (identical), without memory iooi

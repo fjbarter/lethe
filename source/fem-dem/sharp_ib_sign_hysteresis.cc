@@ -73,5 +73,39 @@ SharpIBSignHysteresis<dim>::is_inside(const unsigned int        particle_id,
   return inside;
 }
 
+template <int dim>
+std::vector<typename SharpIBSignHysteresis<dim>::SavedEntry>
+SharpIBSignHysteresis<dim>::get_usable_memory() const
+{
+  std::vector<SavedEntry> entries;
+  for (const auto &[key, entry] : memory)
+    if (entry.pass + 1 >= pass)
+      entries.push_back(
+        SavedEntry{key.first,
+                   key.second,
+                   entry.inside,
+                   static_cast<unsigned int>(pass - entry.pass)});
+  return entries;
+}
+
+template <int dim>
+void
+SharpIBSignHysteresis<dim>::set_memory(const std::vector<SavedEntry> &entries)
+{
+  // Pass 1 is the current pass, so that an entry of the previous pass is
+  // written as pass 0.
+  pass = 1;
+  memory.clear();
+  for (const auto &entry : entries)
+    {
+      AssertThrow(entry.passes_ago <= 1,
+                  dealii::ExcMessage(
+                    "A restored Sharp-IB sign hysteresis entry is older than "
+                    "the previous pass; the checkpoint is inconsistent."));
+      memory.emplace(std::make_pair(entry.particle_id, entry.point),
+                     Entry{entry.inside, pass - entry.passes_ago});
+    }
+}
+
 template class SharpIBSignHysteresis<2>;
 template class SharpIBSignHysteresis<3>;

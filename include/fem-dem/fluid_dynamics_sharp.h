@@ -707,6 +707,37 @@ private:
   virtual void
   read_checkpoint() override;
 
+  /**
+   * @brief Write the Sharp-IB state that carries over from one time step to
+   * the next, without rounding, to <prefix>.ib_state: the time-dependent state
+   * of every particle, the DEM contact histories and contact candidates, and,
+   * for each MPI rank, the sign-hysteresis memory and the particle chosen for
+   * each overconstrained cell. With it, a restart on the same number of MPI
+   * processes continues exactly as an uninterrupted run. Collective: every
+   * rank must call it.
+   *
+   * @param[in] filename Name of the file to write.
+   */
+  void
+  write_exact_restart_state(const std::string &filename);
+
+  /**
+   * @brief Restore the state written by write_exact_restart_state(), if the
+   * file exists. The particle state, the sign-hysteresis memory and the
+   * overconstrained-cell choices are restored immediately; the DEM state is
+   * returned, to be restored with IBParticlesDEM::unpack_restart_state() once
+   * the DEM is initialized. Collective: every rank must call it.
+   *
+   * @param[in] filename Name of the file to read.
+   * @param[out] dem_state Packed DEM state.
+   *
+   * @return True if the file exists and was read; false for a checkpoint
+   * written without it, which is then restored from the rounded text tables
+   * only.
+   */
+  bool
+  read_exact_restart_state(const std::string &filename, std::string &dem_state);
+
 
   /**
    * @brief Read a particle file and populate the initial Sharp-IB particle
@@ -1166,6 +1197,9 @@ private:
    * another particle is closer by more than the sign-hysteresis band.
    */
   std::map<CellId, unsigned int> overconstrained_previous_particle;
+
+  /// Format version of the <prefix>.ib_state checkpoint file.
+  static constexpr unsigned int exact_restart_state_version = 1;
 
   /*
    * These vectors and map are used to keep track of the DOFs that are

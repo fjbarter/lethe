@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <map>
 #include <utility>
+#include <vector>
 
 /**
  * @brief Inside/outside classification of mesh support points with respect
@@ -76,9 +77,10 @@
  * touch the memory. Each MPI rank keeps the memory of the points it
  * evaluates; since every rank evaluates its locally relevant points with the
  * same particle positions in every pass, ghost points are classified
- * identically on all ranks. The memory is not written to checkpoints: after a
- * restart, points start from their plain sign, which only differs from an
- * uninterrupted run if a node lies within the band at the restart time.
+ * identically on all ranks. FluidDynamicsSharp writes the usable memory of
+ * each rank to its checkpoints (get_usable_memory(), set_memory()), so that a
+ * restarted run classifies every point, and therefore solves every time step,
+ * exactly as an uninterrupted one.
  *
  * @tparam dim Spatial dimension.
  */
@@ -137,6 +139,58 @@ public:
   {
     return memory.size();
   }
+
+  /**
+   * @brief Remembered classification of one support point, as written to a
+   * checkpoint.
+   */
+  struct SavedEntry
+  {
+    /// Index of the particle.
+    unsigned int particle_id = 0;
+    /// Support point, in the unshifted mesh frame.
+    dealii::Point<dim> point;
+    /// Remembered classification.
+    bool inside = false;
+    /// 0 if written during the current pass, 1 during the previous one.
+    unsigned int passes_ago = 0;
+
+    /**
+     * @brief Write or read the entry through a boost archive.
+     *
+     * @tparam Archive Boost input or output archive.
+     *
+     * @param[in,out] archive Archive to write to or read from.
+     * @param[in] version Archive version (unused).
+     */
+    template <class Archive>
+    void
+    serialize(Archive &archive, const unsigned int /*version*/)
+    {
+      archive &particle_id &point &inside &passes_ago;
+    }
+  };
+
+  /**
+   * @brief Return the remembered classifications that the next pass can still
+   * use (those written during the current or the previous pass), for a
+   * checkpoint.
+   *
+   * @return The usable entries, with their age in passes.
+   */
+  std::vector<SavedEntry>
+  get_usable_memory() const;
+
+  /**
+   * @brief Replace the memory by entries returned by get_usable_memory(),
+   * after a restart. The band must already be set by reinit(). The next call
+   * to start_new_pass() then sees the same memory as in the uninterrupted
+   * run, so the classifications, and the solution, are identical.
+   *
+   * @param[in] entries Entries to restore.
+   */
+  void
+  set_memory(const std::vector<SavedEntry> &entries);
 
 private:
   /// Order support points lexicographically so they can key a std::map.

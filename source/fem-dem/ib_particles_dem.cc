@@ -13,16 +13,22 @@
 #include <deal.II/fe/fe_system.h>
 #include <deal.II/fe/fe_values.h>
 
+#include <boost/archive/binary_iarchive.hpp>
+#include <boost/archive/binary_oarchive.hpp>
 #include <boost/archive/text_iarchive.hpp>
 #include <boost/archive/text_oarchive.hpp>
 #include <boost/serialization/map.hpp>
+#include <boost/serialization/set.hpp>
 #include <boost/serialization/utility.hpp>
+#include <boost/serialization/vector.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <limits>
 #include <map>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -253,6 +259,101 @@ IBParticlesDEM<dim>::read_contact_history(std::istream &input)
 {
   boost::archive::text_iarchive archive(input);
   archive >> pp_contact_map;
+  accepted_pp_contact_map     = pp_contact_map;
+  contact_history_initialized = false;
+}
+
+namespace
+{
+  /**
+   * @brief Write a contact history map with every field of each contact.
+   *
+   * @tparam Key Key of the inner map (particle index or boundary id).
+   * @tparam ContactInfo IBParticlesDEM<dim>::ContactInfo.
+   *
+   * @param[in,out] archive Output archive.
+   * @param[in] contact_map Contact histories, by particle.
+   */
+  template <typename Key, typename ContactInfo>
+  void
+  save_full_contact_map(
+    boost::archive::binary_oarchive                          &archive,
+    const std::map<unsigned int, std::map<Key, ContactInfo>> &contact_map)
+  {
+    const std::size_t n_particles = contact_map.size();
+    archive << n_particles;
+    for (const auto &[particle_id, contacts] : contact_map)
+      {
+        const std::size_t n_contacts = contacts.size();
+        archive << particle_id << n_contacts;
+        for (const auto &[key, contact] : contacts)
+          {
+            ContactInfo contact_copy = contact;
+            archive << key;
+            contact_copy.serialize_full_state(archive);
+          }
+      }
+  }
+
+  /**
+   * @brief Read a contact history map written by save_full_contact_map().
+   *
+   * @tparam Key Key of the inner map (particle index or boundary id).
+   * @tparam ContactInfo IBParticlesDEM<dim>::ContactInfo.
+   *
+   * @param[in,out] archive Input archive.
+   * @param[out] contact_map Contact histories, by particle.
+   */
+  template <typename Key, typename ContactInfo>
+  void
+  load_full_contact_map(
+    boost::archive::binary_iarchive                    &archive,
+    std::map<unsigned int, std::map<Key, ContactInfo>> &contact_map)
+  {
+    contact_map.clear();
+    std::size_t n_particles = 0;
+    archive >> n_particles;
+    for (std::size_t i = 0; i < n_particles; ++i)
+      {
+        unsigned int particle_id = 0;
+        std::size_t  n_contacts  = 0;
+        archive >> particle_id >> n_contacts;
+        auto &contacts = contact_map[particle_id];
+        for (std::size_t j = 0; j < n_contacts; ++j)
+          {
+            Key key{};
+            archive >> key;
+            contacts[key].serialize_full_state(archive);
+          }
+      }
+  }
+} // namespace
+
+template <int dim>
+std::string
+IBParticlesDEM<dim>::pack_restart_state() const
+{
+  std::ostringstream stream;
+  {
+    boost::archive::binary_oarchive archive(stream);
+    save_full_contact_map(archive, pp_contact_map);
+    save_full_contact_map(archive, pw_contact_map);
+    archive << particles_contact_candidates;
+  }
+  return stream.str();
+}
+
+template <int dim>
+void
+IBParticlesDEM<dim>::unpack_restart_state(const std::string &state)
+{
+  std::istringstream              stream(state);
+  boost::archive::binary_iarchive archive(stream);
+  load_full_contact_map(archive, pp_contact_map);
+  load_full_contact_map(archive, pw_contact_map);
+  archive >> particles_contact_candidates;
+  // The next time step snapshots the restored history, as it does after a
+  // time step of an uninterrupted run.
   accepted_pp_contact_map     = pp_contact_map;
   contact_history_initialized = false;
 }
