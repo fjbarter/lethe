@@ -80,6 +80,7 @@ public:
   {
     assemble_rhs();
     sharp_edge();
+    pin_pressure_pockets();
   }
 
 protected:
@@ -192,6 +193,9 @@ private:
   virtual void
   assemble_matrix_and_rhs()
   {
+    // SHARP-TEMPORARY-DEBUG-TOP
+    debug_report_update_maxima();
+    // SHARP-TEMPORARY-DEBUG-BOTTOM
     if (some_particles_are_coupled)
       {
         if (this->get_current_newton_iteration() != 0)
@@ -218,6 +222,8 @@ private:
     this->FluidDynamicsMatrixBased<dim>::assemble_system_matrix();
 
     sharp_edge();
+    detect_pressure_pockets();
+    pin_pressure_pockets();
     // SHARP-TEMPORARY-DEBUG-TOP
     debug_check_system_matrix();
     // SHARP-TEMPORARY-DEBUG-BOTTOM
@@ -737,6 +743,50 @@ private:
    */
   bool
   read_exact_restart_state(const std::string &filename, std::string &dem_state);
+
+  // SHARP-TEMPORARY-DEBUG-TOP
+  /**
+   * @brief Find the pressure pockets of the assembled system (enabled with
+   * SHARP_POCKET_CHECK=1 or SHARP_POCKET_PIN=1).
+   *
+   * A pocket is fluid sealed by immersed boundaries (and walls), as resolved
+   * by the mesh: every velocity around it is prescribed, so its pressure is
+   * only defined up to a constant, apart from the weak PSPG coupling to the
+   * neighbouring pressures, and the system is nearly singular. Pressure
+   * unknowns are grouped through the momentum equations of free velocity
+   * DoFs (DoFs of assembled cells without an immersed-boundary equation):
+   * the pressures of the cells around such a node are strongly coupled. The
+   * largest group is the main flow; any other group without an outlet,
+   * pressure or traction boundary is a pocket. Each pocket is reported on one
+   * line; with SHARP_POCKET_PIN, one of its pressure unknowns is recorded to
+   * be pinned by pin_pressure_pockets(). Collective.
+   */
+  void
+  detect_pressure_pockets();
+
+  /**
+   * @brief Pin the pressure unknowns recorded by detect_pressure_pockets()
+   * for the current time step: the row becomes its diagonal only and the
+   * right-hand side zero, so the Newton correction keeps the pocket's
+   * pressure level. Collective.
+   */
+  void
+  pin_pressure_pockets();
+
+  /**
+   * @brief Report the largest entries of the last Newton update (enabled with
+   * SHARP_DEBUG_UPDATE_MAX=1): for the velocity and the pressure, the five
+   * largest |du| with their support point, component, cell classification
+   * and nearest particles. Collective.
+   */
+  void
+  debug_report_update_maxima();
+
+  /// Locally owned pressure unknowns to pin, one per pocket.
+  std::vector<types::global_dof_index> pressure_pocket_pins;
+  /// Time step for which pressure_pocket_pins is valid.
+  unsigned int pressure_pocket_step = numbers::invalid_unsigned_int;
+  // SHARP-TEMPORARY-DEBUG-BOTTOM
 
 
   /**

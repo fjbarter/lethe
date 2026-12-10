@@ -35,6 +35,7 @@
 
 #include <deal.II/lac/dynamic_sparsity_pattern.h>
 #include <deal.II/lac/full_matrix.h>
+#include <deal.II/lac/la_parallel_vector.h>
 #include <deal.II/lac/sparsity_tools.h>
 
 #include <boost/archive/binary_iarchive.hpp>
@@ -49,7 +50,9 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <numbers>
+#include <numeric>
 #include <stdexcept>
 #include <tuple>
 // SHARP-TEMPORARY-DEBUG-TOP
@@ -1140,11 +1143,13 @@ FluidDynamicsSharp<dim>::optimized_generate_cut_cells_map()
       bool         empty    = true;
       unsigned int lvl_iter = 0;
 
-      // Fix max level search
-      unsigned int max_lvl_search =
-        this->dof_handler->get_triangulation().n_levels() - 2;
+      // Fix max level search. n_levels - 2 would underflow with a single
+      // level.
+      const unsigned int n_levels =
+        this->dof_handler->get_triangulation().n_levels();
+      unsigned int max_lvl_search = (n_levels > 2) ? n_levels - 2 : 0;
       if (max_lvl_search < 4)
-        max_lvl_search = this->dof_handler->get_triangulation().n_levels();
+        max_lvl_search = n_levels;
 
       // Search for candidates until at least one is found or until the
       // max_lvl_search is reached
@@ -5729,6 +5734,447 @@ FluidDynamicsSharp<dim>::read_exact_restart_state(const std::string &filename,
   sign_hysteresis.set_memory(hysteresis_entries);
   return true;
 }
+
+// SHARP-TEMPORARY-DEBUG-TOP
+template <int dim>
+void
+FluidDynamicsSharp<dim>::detect_pressure_pockets()
+{
+  static const bool pin_on   = std::getenv("SHARP_POCKET_PIN") != nullptr;
+  static const bool check_on = pin_on || std::getenv("SHARP_POCKET_CHECK");
+  pressure_pocket_pins.clear();
+  pressure_pocket_step = this->simulation_control->get_iteration_number();
+  if (!check_on)
+    return;
+
+  // Cells assembled with the Navier-Stokes equations: neither cut, nor
+  // overconstrained, nor inside a particle. Every velocity DoF of the other
+  // cells receives an immersed-boundary equation (or a Laplacian inside).
+  const auto cell_is_assembled = [this](const auto &cell) {
+    const auto cut = cut_cells_map.find(cell);
+    if (cut != cut_cells_map.end() && cut->second.is_cut)
+      return false;
+    const auto over = overconstrained_fluid_cell_map.find(cell);
+    if (over != overconstrained_fluid_cell_map.end() &&
+        over->second.is_overconstrained)
+      return false;
+    const auto inside = cells_inside_map.find(cell);
+    if (inside != cells_inside_map.end() && inside->second.is_inside)
+      return false;
+    return true;
+  };
+
+  std::set<types::boundary_id> open_boundaries;
+  for (const auto &[id, type] :
+       this->simulation_parameters.boundary_conditions.type)
+    if (type == BoundaryConditions::FluidDynamicsBoundaryType::outlet ||
+        type == BoundaryConditions::FluidDynamicsBoundaryType::pressure ||
+        type == BoundaryConditions::FluidDynamicsBoundaryType::neumann_traction)
+      open_boundaries.insert(id);
+
+  const unsigned int dofs_per_cell = this->fe->n_dofs_per_cell();
+  std::vector<types::global_dof_index> dof_indices(dofs_per_cell);
+  std::vector<types::global_dof_index> pressure_list, imposed_list;
+  for (const auto &cell : this->dof_handler->active_cell_iterators())
+    if (!cell->is_artificial())
+      {
+        const bool assembled = cell_is_assembled(cell);
+        cell->get_dof_indices(dof_indices);
+        for (unsigned int i = 0; i < dofs_per_cell; ++i)
+          if (this->fe->system_to_component_index(i).first == dim)
+            pressure_list.push_back(dof_indices[i]);
+          else if (!assembled)
+            imposed_list.push_back(dof_indices[i]);
+      }
+  const auto make_set = [this](std::vector<types::global_dof_index> &list) {
+    std::sort(list.begin(), list.end());
+    list.erase(std::unique(list.begin(), list.end()), list.end());
+    IndexSet set(this->dof_handler->n_dofs());
+    set.add_indices(list.begin(), list.end());
+    set.compress();
+    return set;
+  };
+  const IndexSet     relevant_pressure = make_set(pressure_list);
+  const IndexSet     imposed_velocity  = make_set(imposed_list);
+  const unsigned int n_slots           = relevant_pressure.n_elements();
+
+  // Union-find over the pressure unknowns. Two pressure unknowns are strongly
+  // coupled if they appear in the momentum equation of a free velocity DoF
+  // (pressure gradient term): the pressure unknowns of the cells around a
+  // free, locally owned velocity node are merged. Through prescribed
+  // velocities, pressures only couple through the PSPG term, which is weaker
+  // by orders of magnitude: a group of pressures coupled to the rest of the
+  // fluid only that way is nearly singular.
+  std::vector<unsigned int> parent(n_slots);
+  std::iota(parent.begin(), parent.end(), 0U);
+  const auto find = [&parent](unsigned int i) {
+    while (parent[i] != i)
+      {
+        parent[i] = parent[parent[i]];
+        i         = parent[i];
+      }
+    return i;
+  };
+  std::vector<char>         strong_slot(n_slots, 0), open_slot(n_slots, 0);
+  std::vector<unsigned int> cell_slots;
+  for (const auto &cell : this->dof_handler->active_cell_iterators())
+    if (!cell->is_artificial() && cell_is_assembled(cell))
+      {
+        cell->get_dof_indices(dof_indices);
+        bool has_free_velocity = false;
+        for (unsigned int i = 0; i < dofs_per_cell && !has_free_velocity; ++i)
+          {
+            const auto dof = dof_indices[i];
+            has_free_velocity =
+              this->fe->system_to_component_index(i).first < dim &&
+              this->locally_owned_dofs.is_element(dof) &&
+              !imposed_velocity.is_element(dof) &&
+              !this->zero_constraints.is_constrained(dof);
+          }
+        if (!has_free_velocity)
+          continue;
+        bool on_open_boundary = false;
+        for (const auto face : cell->face_indices())
+          if (cell->face(face)->at_boundary() &&
+              open_boundaries.count(cell->face(face)->boundary_id()))
+            on_open_boundary = true;
+        cell_slots.clear();
+        for (unsigned int i = 0; i < dofs_per_cell; ++i)
+          if (this->fe->system_to_component_index(i).first == dim)
+            cell_slots.push_back(
+              relevant_pressure.index_within_set(dof_indices[i]));
+        for (const auto slot : cell_slots)
+          {
+            strong_slot[slot] = 1;
+            if (on_open_boundary)
+              open_slot[slot] = 1;
+            const unsigned int a = find(cell_slots[0]);
+            const unsigned int b = find(slot);
+            if (a != b)
+              parent[std::max(a, b)] = std::min(a, b);
+          }
+      }
+
+  // Global group label: the smallest global index of the group, merged
+  // across processes through the ghost unknowns until no label changes.
+  constexpr double    no_label = std::numeric_limits<double>::max();
+  std::vector<double> root_label(n_slots, no_label);
+  for (unsigned int s = 0; s < n_slots; ++s)
+    if (strong_slot[s])
+      root_label[find(s)] =
+        std::min(root_label[find(s)],
+                 static_cast<double>(relevant_pressure.nth_index_in_set(s)));
+  LinearAlgebra::distributed::Vector<double> labels(this->locally_owned_dofs,
+                                                    this->locally_relevant_dofs,
+                                                    this->mpi_communicator);
+  bool                                       changed  = true;
+  unsigned int                               n_rounds = 0;
+  while (changed)
+    {
+      ++n_rounds;
+      for (unsigned int i = 0;
+           i < labels.locally_owned_size() +
+                 labels.get_partitioner()->n_ghost_indices();
+           ++i)
+        labels.local_element(i) = no_label;
+      for (unsigned int s = 0; s < n_slots; ++s)
+        if (strong_slot[s])
+          {
+            const auto index = relevant_pressure.nth_index_in_set(s);
+            labels(index)    = std::min(labels(index), root_label[find(s)]);
+          }
+      labels.compress(VectorOperation::min);
+      labels.update_ghost_values();
+      bool local_change = false;
+      for (unsigned int s = 0; s < n_slots; ++s)
+        {
+          const double value = labels(relevant_pressure.nth_index_in_set(s));
+          if (value == no_label)
+            continue;
+          if (!strong_slot[s])
+            {
+              // Strong on another process only: it carries that label here.
+              strong_slot[s] = 1;
+              root_label[s]  = value;
+              local_change   = true;
+              continue;
+            }
+          const unsigned int root = find(s);
+          if (value < root_label[root])
+            {
+              root_label[root] = value;
+              local_change     = true;
+            }
+        }
+      changed =
+        Utilities::MPI::logical_or(local_change, this->mpi_communicator);
+    }
+
+  // Size (locally owned pressure unknowns) and openness of each group.
+  std::map<double, std::pair<bool, unsigned long>> groups;
+  for (unsigned int s = 0; s < n_slots; ++s)
+    if (strong_slot[s])
+      {
+        auto &group = groups[root_label[find(s)]];
+        group.first = group.first || open_slot[s];
+        if (this->locally_owned_dofs.is_element(
+              relevant_pressure.nth_index_in_set(s)))
+          group.second += 1;
+      }
+  std::vector<std::tuple<double, bool, unsigned long>> local_groups;
+  for (const auto &[label, group] : groups)
+    local_groups.emplace_back(label, group.first, group.second);
+  const auto all_groups =
+    Utilities::MPI::all_gather(this->mpi_communicator, local_groups);
+  std::map<double, std::pair<bool, unsigned long>> merged;
+  for (const auto &rank_groups : all_groups)
+    for (const auto &[label, open, size] : rank_groups)
+      {
+        auto &group = merged[label];
+        group.first = group.first || open;
+        group.second += size;
+      }
+  // The largest group is the main flow; it is anchored even without an open
+  // boundary (the pressure level is then fixed elsewhere).
+  double        main_label = no_label;
+  unsigned long main_size  = 0;
+  for (const auto &[label, group] : merged)
+    if (group.second > main_size)
+      {
+        main_size  = group.second;
+        main_label = label;
+      }
+  std::vector<std::pair<double, unsigned long>> pockets;
+  for (const auto &[label, group] : merged)
+    if (label != main_label && !group.first)
+      pockets.emplace_back(label, group.second);
+  if (pockets.empty())
+    return;
+
+  // Bounding box of each pocket, from the support points of its unknowns.
+  const auto             &unit_points = this->fe->get_unit_support_points();
+  std::vector<Point<dim>> low(pockets.size()), high(pockets.size());
+  // Pinned unknown of each pocket: its smallest unconstrained global index.
+  std::vector<types::global_dof_index> pin(pockets.size(),
+                                           numbers::invalid_dof_index);
+  for (unsigned int k = 0; k < pockets.size(); ++k)
+    for (unsigned int d = 0; d < dim; ++d)
+      {
+        low[k][d]  = std::numeric_limits<double>::max();
+        high[k][d] = std::numeric_limits<double>::lowest();
+      }
+  for (const auto &cell : this->dof_handler->active_cell_iterators())
+    if (cell->is_locally_owned())
+      {
+        cell->get_dof_indices(dof_indices);
+        for (unsigned int i = 0; i < dofs_per_cell; ++i)
+          {
+            if (this->fe->system_to_component_index(i).first != dim)
+              continue;
+            const unsigned int slot =
+              relevant_pressure.index_within_set(dof_indices[i]);
+            if (!strong_slot[slot])
+              continue;
+            const double label = root_label[find(slot)];
+            for (unsigned int k = 0; k < pockets.size(); ++k)
+              if (pockets[k].first == label)
+                {
+                  const Point<dim> point =
+                    this->mapping->transform_unit_to_real_cell(cell,
+                                                               unit_points[i]);
+                  for (unsigned int d = 0; d < dim; ++d)
+                    {
+                      low[k][d]  = std::min(low[k][d], point[d]);
+                      high[k][d] = std::max(high[k][d], point[d]);
+                    }
+                  if (this->locally_owned_dofs.is_element(dof_indices[i]) &&
+                      !this->zero_constraints.is_constrained(dof_indices[i]))
+                    pin[k] = std::min(pin[k], dof_indices[i]);
+                }
+          }
+      }
+  for (unsigned int k = 0; k < pockets.size(); ++k)
+    {
+      for (unsigned int d = 0; d < dim; ++d)
+        {
+          low[k][d]  = Utilities::MPI::min(low[k][d], this->mpi_communicator);
+          high[k][d] = Utilities::MPI::max(high[k][d], this->mpi_communicator);
+        }
+      const types::global_dof_index pinned =
+        Utilities::MPI::min(pin[k], this->mpi_communicator);
+      std::ostringstream line;
+      line << std::scientific << std::setprecision(4)
+           << "[SHARP-POCKET] step=" << pressure_pocket_step
+           << " newton=" << this->get_current_newton_iteration() << " pocket "
+           << k + 1 << "/" << pockets.size() << ": " << pockets[k].second
+           << " pressure unknowns, box " << low[k] << " to " << high[k]
+           << " (main flow " << main_size << ", " << merged.size()
+           << " groups, " << n_rounds << " rounds)"
+           << (pin_on ? ", pinned dof " + std::to_string(pinned) :
+                        std::string(", not pinned"));
+      this->pcout << line.str() << std::endl;
+      if (pin_on && pinned != numbers::invalid_dof_index &&
+          this->locally_owned_dofs.is_element(pinned))
+        pressure_pocket_pins.push_back(pinned);
+    }
+}
+
+template <int dim>
+void
+FluidDynamicsSharp<dim>::debug_report_update_maxima()
+{
+  static const bool on = std::getenv("SHARP_DEBUG_UPDATE_MAX") != nullptr;
+  if (!on || this->get_current_newton_iteration() == 0)
+    return;
+
+  constexpr unsigned int n_top         = 5;
+  const unsigned int     dofs_per_cell = this->fe->n_dofs_per_cell();
+  const auto            &unit_points   = this->fe->get_unit_support_points();
+  std::vector<types::global_dof_index> dof_indices(dofs_per_cell);
+
+  // (|du|, du, dof, component, x, y, z, flags)
+  using Entry = std::tuple<double,
+                           double,
+                           types::global_dof_index,
+                           unsigned int,
+                           double,
+                           double,
+                           double,
+                           unsigned int>;
+  std::vector<Entry> top[2];
+  std::vector<char>  seen(this->locally_owned_dofs.n_elements(), 0);
+  for (const auto &cell : this->dof_handler->active_cell_iterators())
+    if (cell->is_locally_owned())
+      {
+        cell->get_dof_indices(dof_indices);
+        for (unsigned int i = 0; i < dofs_per_cell; ++i)
+          {
+            const auto dof = dof_indices[i];
+            if (!this->locally_owned_dofs.is_element(dof))
+              continue;
+            const auto local = this->locally_owned_dofs.index_within_set(dof);
+            if (seen[local])
+              continue;
+            seen[local] = 1;
+            const unsigned int component =
+              this->fe->system_to_component_index(i).first;
+            const double value = this->newton_update(dof);
+            auto        &list  = top[component == dim ? 1 : 0];
+            if (list.size() == n_top &&
+                std::abs(value) <= std::get<0>(list.back()))
+              continue;
+            const Point<dim> point =
+              this->mapping->transform_unit_to_real_cell(cell, unit_points[i]);
+            list.emplace_back(std::abs(value),
+                              value,
+                              dof,
+                              component,
+                              point[0],
+                              point[1],
+                              dim == 3 ? point[dim - 1] : 0.,
+                              0U);
+            std::sort(list.begin(),
+                      list.end(),
+                      [](const auto &a, const auto &b) {
+                        return std::get<0>(a) > std::get<0>(b);
+                      });
+            if (list.size() > n_top)
+              list.pop_back();
+          }
+      }
+  // Classification of the cells around each selected DoF: 1 cut, 2 inside,
+  // 4 overconstrained, 8 assembled.
+  for (auto &list : top)
+    for (auto &entry : list)
+      for (const auto &cell : this->dof_handler->active_cell_iterators())
+        if (cell->is_locally_owned() || cell->is_ghost())
+          {
+            cell->get_dof_indices(dof_indices);
+            if (std::find(dof_indices.begin(),
+                          dof_indices.end(),
+                          std::get<2>(entry)) == dof_indices.end())
+              continue;
+            unsigned int flags = 0;
+            const auto   cut   = cut_cells_map.find(cell);
+            if (cut != cut_cells_map.end() && cut->second.is_cut)
+              flags |= 1;
+            const auto inside = cells_inside_map.find(cell);
+            if (inside != cells_inside_map.end() && inside->second.is_inside)
+              flags |= 2;
+            const auto over = overconstrained_fluid_cell_map.find(cell);
+            if (over != overconstrained_fluid_cell_map.end() &&
+                over->second.is_overconstrained)
+              flags |= 4;
+            if (flags == 0)
+              flags = 8;
+            std::get<7>(entry) |= flags;
+          }
+
+  const char *names[2] = {"velocity", "pressure"};
+  for (unsigned int c = 0; c < 2; ++c)
+    {
+      const auto gathered =
+        Utilities::MPI::all_gather(this->mpi_communicator, top[c]);
+      std::vector<Entry> all;
+      for (const auto &rank_entries : gathered)
+        all.insert(all.end(), rank_entries.begin(), rank_entries.end());
+      std::sort(all.begin(), all.end(), [](const auto &a, const auto &b) {
+        return std::get<0>(a) > std::get<0>(b);
+      });
+      if (all.size() > n_top)
+        all.resize(n_top);
+      for (const auto &entry : all)
+        {
+          Point<dim> point;
+          point[0]       = std::get<4>(entry);
+          point[1]       = std::get<5>(entry);
+          point[dim - 1] = std::get<6>(entry);
+          std::vector<std::pair<double, unsigned int>> distances;
+          for (unsigned int p = 0; p < particles.size(); ++p)
+            distances.emplace_back(particles[p].get_levelset(point), p);
+          std::sort(distances.begin(), distances.end());
+          std::ostringstream line;
+          line << std::scientific << std::setprecision(4)
+               << "[SHARP-TEMP] update_max step="
+               << this->simulation_control->get_iteration_number()
+               << " newton=" << this->get_current_newton_iteration() << " "
+               << names[c] << " du=" << std::get<1>(entry)
+               << " dof=" << std::get<2>(entry)
+               << " component=" << std::get<3>(entry) << " point=" << point
+               << " cells(1cut,2in,4over,8fluid)=" << std::get<7>(entry)
+               << " nearest";
+          for (unsigned int k = 0;
+               k < std::min<std::size_t>(3, distances.size());
+               ++k)
+            line << " " << distances[k].second << ":" << distances[k].first;
+          this->pcout << line.str() << std::endl;
+        }
+    }
+}
+
+template <int dim>
+void
+FluidDynamicsSharp<dim>::pin_pressure_pockets()
+{
+  const bool valid =
+    pressure_pocket_step == this->simulation_control->get_iteration_number();
+  if (!Utilities::MPI::logical_or(valid && !pressure_pocket_pins.empty(),
+                                  this->mpi_communicator))
+    return;
+  if (valid)
+    for (const auto dof : pressure_pocket_pins)
+      {
+        double row_max = 0.;
+        for (auto entry = this->system_matrix.begin(dof);
+             entry != this->system_matrix.end(dof);
+             ++entry)
+          row_max = std::max(row_max, std::abs(entry->value()));
+        this->system_matrix.clear_row(dof, row_max > 0. ? row_max : 1.);
+        this->system_rhs(dof) = 0.;
+      }
+  this->system_rhs.compress(VectorOperation::insert);
+}
+// SHARP-TEMPORARY-DEBUG-BOTTOM
 
 template <int dim>
 void

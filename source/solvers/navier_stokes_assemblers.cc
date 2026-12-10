@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 template <int dim>
 void
@@ -2837,7 +2838,12 @@ OutletBoundaryCondition<dim>::assemble_matrix(
                               // Differentiate both velocity factors in the
                               // backflow stabilization term. The slope is 1 or
                               // 0 without smoothing.
-                              if (normal_outflux_slope > 0. &&
+                              // SHARP-TEMPORARY-DEBUG-TOP
+                              static const bool skip_slope =
+                                std::getenv("LETHE_DEBUG_OUTLET_NO_SLOPE") !=
+                                nullptr;
+                              // SHARP-TEMPORARY-DEBUG-BOTTOM
+                              if (!skip_slope && normal_outflux_slope > 0. &&
                                   comp_j < static_cast<unsigned int>(dim))
                                 local_matrix(i, j) -=
                                   penalty_parameter * beta *

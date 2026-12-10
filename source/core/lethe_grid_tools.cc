@@ -167,9 +167,9 @@ LetheGridTools::find_cell_around_point_with_tree(
     }
   else
     {
-      max_lvl_search = dof_handler.get_triangulation().n_levels() - 2;
-      if (max_lvl_search < 4)
-        max_lvl_search = dof_handler.get_triangulation().n_levels();
+      // n_levels() - 2 wraps around for a mesh with a single level.
+      const unsigned int levels = dof_handler.get_triangulation().n_levels();
+      max_lvl_search            = levels > 5 ? levels - 2 : levels;
     }
 
   while (lvl < max_lvl_search)
@@ -371,6 +371,36 @@ LetheGridTools::find_cell_around_point_with_neighbors(
           return active_neighbors_set[i];
         }
     }
+
+  // Search the next rings of cells around the cell before the global search,
+  // which goes through every cell of the coarse mesh: on a mesh made of one
+  // level of subdivided cells, that is every cell of the mesh, on every rank.
+  constexpr unsigned int                                   n_extra_rings = 3;
+  std::set<typename DoFHandler<dim>::active_cell_iterator> visited(
+    active_neighbors_set.begin(), active_neighbors_set.end());
+  visited.insert(cell);
+  std::vector<typename DoFHandler<dim>::active_cell_iterator> ring =
+    active_neighbors_set;
+  for (unsigned int r = 0; r < n_extra_rings && !ring.empty(); ++r)
+    {
+      std::vector<typename DoFHandler<dim>::active_cell_iterator> next_ring;
+      for (const auto &ring_cell : ring)
+        for (unsigned int v = 0; v < GeometryInfo<dim>::vertices_per_cell; ++v)
+          {
+            const auto vertex_cells =
+              vertices_cell_map.find(ring_cell->vertex_index(v));
+            if (vertex_cells == vertices_cell_map.end())
+              continue;
+            for (const auto &neighbor : vertex_cells->second)
+              if (visited.insert(neighbor).second)
+                next_ring.push_back(neighbor);
+          }
+      for (const auto &neighbor : next_ring)
+        if (neighbor->point_inside(point))
+          return neighbor;
+      ring = std::move(next_ring);
+    }
+
   // The cell is not found near the initial cell, so we use the cell tree
   // algorithm instead (much slower).
   return LetheGridTools::find_cell_around_point_with_tree(dof_handler,
