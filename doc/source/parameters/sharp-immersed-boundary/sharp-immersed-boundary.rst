@@ -338,16 +338,22 @@ to define a conformal mesh for the fluid between the particles.
     they are too close to each other to accurately resolve the flow between
     them.
 
-  * The ``lubrication range min`` parameter defines the minimal distance used
-    in the lubrication force calculation. The range is defined as a multiple of
-    the same length :math:`\Delta` and cannot be larger than the
-    ``lubrication range max``, unless the latter is 0 or the lubrication force
-    is disabled. This limits the force that can be applied on a particle
+  * The ``lubrication range min`` parameter defines the gap below which the
+    lubrication force fades linearly to zero at contact. The range is defined
+    as a multiple of the same length :math:`\Delta` and cannot be larger than
+    the ``lubrication range max``, unless the latter is 0 or the lubrication
+    force is disabled. This limits the force that can be applied on a particle
     since the lubrification force has a singularity when the distance between 2
-    particles is 0. We use this parameter to define a lower bound on the
-    distance between 2 particles for the force calculation to avoid this
-    singularity. Physically, this distance can be interpreted as the surface
-    roughness of the particles.
+    particles is 0. Physically, this distance can be interpreted as the surface
+    roughness of the particles. The force is largest at this gap and decreases
+    to zero at contact, where the contact force takes over, so that the force
+    on a particle is continuous when a contact starts. A force that jumps to
+    zero at contact makes the impulse integrated over a time step jump with the
+    fluid force, which can prevent the coupled non-linear iterations from
+    converging. Compared with a force held at its largest value down to
+    contact, the impulse of an approach from :math:`y_{max}` to contact is
+    smaller by :math:`\frac{1}{2}\left(1 - y_{min}/y_{max}\right)` over
+    :math:`\ln(y_{max}/y_{min})`, i.e. 16% with the default values.
 
     .. note::
 
@@ -356,8 +362,7 @@ to define a conformal mesh for the fluid between the particles.
        :math:`\mathbf{F_{lub_{ij}}} = \frac{3}{2} \pi \mu_f \left(\frac{d_{p_i} d_{p_j}}{d_{p_i}+d_{p_j}}\right)^2 \left(\frac{1}{y} - \frac{1}{y_{max}}\right)(\mathbf{v_{ij}}\cdot \mathbf{e_{ij}})\mathbf{e_{ij}}`.
        Where :math:`\mu_f` is the fluid viscosity, :math:`d_{p_i}` the diameter
        of the first particle, :math:`d_{p_j}` the diameter of the second
-       particle, :math:`y` the gap between the two particles, bounded below by
-       :math:`\Delta` times the ``lubrication range min``, :math:`y_{max}`
+       particle, :math:`y` the gap between the two particles, :math:`y_{max}`
        equal to :math:`\Delta` times the ``lubrication range max``,
        :math:`\mathbf{v_{ij}} = \mathbf{v_j} - \mathbf{v_i}` the relative
        velocity of the two particles, and :math:`\mathbf{e_{ij}}` the unit

@@ -20,8 +20,9 @@
  * The distance between the centers and the distance from the center to the
  * wall differ from 1, so a force that depends on the length unit is detected.
  *
- * For both, the gap is limited to h_min and the force is zero beyond h_max.
- * The velocity of a moving wall is taken into account and an inverted range is
+ * For both, below h_min the force fades linearly to zero at contact, i.e. it is
+ * the force at h_min times h/h_min, and the force is zero beyond h_max. The
+ * velocity of a moving wall is taken into account and an inverted range is
  * rejected.
  */
 
@@ -54,7 +55,6 @@
 
 #include <../tests/tests.h>
 
-#include <algorithm>
 #include <memory>
 #include <numbers>
 #include <string>
@@ -89,9 +89,12 @@ expected_lubrication_force(const double        effective_diameter,
 {
   if (surface_gap >= h_max)
     return Tensor<1, 3>();
+  // Below h_min, the force at h_min times h/h_min
+  const double gap_factor = (surface_gap >= h_min) ?
+                              1. / surface_gap - 1. / h_max :
+                              (1. / h_min - 1. / h_max) * surface_gap / h_min;
   return 1.5 * std::numbers::pi * mu * effective_diameter * effective_diameter *
-         (1. / std::max(surface_gap, h_min) - 1. / h_max) *
-         (relative_velocity * unit_vector) * unit_vector;
+         gap_factor * (relative_velocity * unit_vector) * unit_vector;
 }
 
 template <int dim>
@@ -322,9 +325,9 @@ test()
     const double gap_below_minimum = 0.5 * h_min;
     const double gap_above_maximum = 1.4 * h_max;
 
-    log_check("Particle-particle gap is limited to h_min",
+    log_check("Particle-particle force fades linearly below h_min",
               pair_is_right(gap_below_minimum));
-    log_check("Particle-wall gap is limited to h_min",
+    log_check("Particle-wall force fades linearly below h_min",
               wall_is_right(gap_below_minimum, wall_at_rest));
     log_check("Particle-particle force is zero beyond h_max",
               pair_is_right(gap_above_maximum));

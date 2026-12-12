@@ -35,6 +35,82 @@
 namespace
 {
   /**
+   * @brief Gap factor of the lubrication force, \f$1/h - 1/h_{max}\f$ above
+   * h_min, faded linearly to zero between h_min and contact.
+   *
+   * The lubrication force of a pair (or of a particle and a wall) is
+   * \f$\frac{3}{2}\pi\mu d_{eff}^2 \, g(h) \, (\mathbf{v}\cdot\mathbf{e})
+   * \mathbf{e}\f$ with this factor \f$g(h)\f$.
+   *
+   * Why the fade. The force used to be limited by clamping the gap at h_min,
+   * and was zero as soon as the surfaces overlapped. It therefore jumped from
+   * its largest value, \f$1/h_{min} - 1/h_{max}\f$, to zero at contact. The
+   * DEM integrates the CFD time step with a fixed number of RK4 sub-steps, and
+   * each RK stage sees either a positive gap (full clamped force) or an
+   * overlap (no lubrication, and a contact force that is still almost zero).
+   * The impulse of the step is thus a step function of the fluid force: it
+   * jumps by one RK stage of the clamped force (dt_dem/6 or dt_dem/3 times
+   * it) wherever the first touch moves across a stage boundary. The Sharp
+   * solver iterates the particle velocity with a secant method on a residual
+   * that contains this impulse, so near such a jump the residual has no root
+   * and the non-linear iterations cycle until they give up. In a sheared
+   * suspension where two spheres of radius 40 and 50 um touched at about
+   * 0.8 m/s, the jump was a particle residual of 1.2e-2, against a tolerance
+   * of 1e-3, and whether a run met it depended on the floating-point rounding
+   * of the build. A force that is continuous at contact makes the impulse
+   * continuous in the fluid force.
+   *
+   * Options considered:
+   * - Linear fade to zero over (0, h_min) (this function). Continuous at
+   *   h_min and at contact, never larger than the former clamped force, and
+   *   only the gaps below h_min change.
+   * - Keep the clamped force while the surfaces overlap. Continuous too, but
+   *   it adds a viscous damping during the whole solid contact, whose duration
+   *   is set by the contact stiffness. It lowers the restitution of every
+   *   collision by an amount that depends on numerical parameters.
+   * - A profile that keeps the impulse of the clamped force, e.g.
+   *   \f$(4h/h_{min} - 3h^2/h_{min}^2)\f$ times the clamped force. It exceeds
+   *   the former limit by 4/3 and is steeper at contact.
+   * - More sub-steps, or locating the touch exactly. The jump shrinks only in
+   *   proportion to dt_dem (ten times more sub-steps for a jump at about the
+   *   tolerance) and the force is still discontinuous.
+   *
+   * Effect on the physics. Below h_min the force is already a regularization:
+   * the 1/h force is singular, its impulse diverges logarithmically, and
+   * h_min is a numerical parameter (a fraction of the cell size), read as a
+   * surface roughness. Along a normal approach at speed \f$v\f$, dt = dh/v, so
+   * the impulse of the force between h_max and contact is
+   * \f$\frac{3}{2}\pi\mu d_{eff}^2 \int_0^{h_{max}} g(h)\,dh\f$, independent
+   * of the speed, with the integral of \f$g\f$ equal to:
+   * - clamped: \f$\ln(h_{max}/h_{min})\f$;
+   * - faded: \f$\ln(h_{max}/h_{min}) - \frac{1}{2}(1 - h_{min}/h_{max})\f$.
+   * With the default ratio h_max/h_min = 20, the faded impulse is 16% smaller,
+   * the impulse of the clamped force with an h_min 1.61 times larger (0.16
+   * instead of 0.1 times the cell length). The force above h_min and the
+   * contact force are unchanged. Head-on collisions of spheres of radius 40
+   * and 50 um (restitution coefficient 0.5) confirm this equivalence: from
+   * 0.4 to 3 m/s, the effective restitutions with the fade are 0.235 to
+   * 0.466, against 0.189 to 0.459 with the clamped force, and within 0.003 of
+   * the clamped force with h_min 1.61 times larger. Approaches that the
+   * lubrication stops before the gap reaches h_min are unchanged.
+   *
+   * @param[in] gap Gap between the surfaces, positive.
+   * @param[in] h_min Gap below which the force fades linearly to zero.
+   * @param[in] h_max Gap beyond which there is no lubrication force.
+   *
+   * @return The factor \f$g(h)\f$.
+   */
+  double
+  lubrication_gap_factor(const double gap,
+                         const double h_min,
+                         const double h_max)
+  {
+    if (gap >= h_min)
+      return 1. / gap - 1. / h_max;
+    return (1. / h_min - 1. / h_max) * gap / h_min;
+  }
+
+  /**
    * @brief Duration of contact to integrate the tangential displacement over
    * in the sub-step in which a contact starts.
    *
@@ -745,19 +821,13 @@ IBParticlesDEM<dim>::calculate_pp_lubrication_force(
                     periodic_offset[d];
 
               // Calculation of normal overlap
-              double gap =
+              const double gap =
                 particle_one_location.distance(particle_two_location) -
                 (particle_one.radius + particle_two.radius);
               if (gap > 0 and gap < h_max)
                 // This means that the adjacent particles are very close but
                 // not in contact
                 {
-                  // Limit the smallest gap calculated
-                  if (gap < h_min)
-                    {
-                      gap = h_min;
-                    }
-
                   // Unit vector from particle two to particle one. Its norm
                   // is not zero since the gap is positive. The radial
                   // velocity is positive when the particles approach each
@@ -772,15 +842,17 @@ IBParticlesDEM<dim>::calculate_pp_lubrication_force(
                                      particle_one.velocity);
 
                   // Evaluate the force. The 1/h_max term makes the force
-                  // vanish at the end of the lubrication range.
+                  // vanish at the end of the lubrication range. Below h_min,
+                  // the force fades linearly to zero at contact so that it
+                  // is continuous there; see lubrication_gap_factor.
                   const double diameter_one = 2. * particle_one.radius;
                   const double diameter_two = 2. * particle_two.radius;
                   const double effective_diameter =
                     diameter_one * diameter_two / (diameter_one + diameter_two);
                   const Tensor<1, 3> f_lub =
                     1.5 * PI * mu * effective_diameter * effective_diameter *
-                    (1. / gap - 1. / h_max) * radial_velocity *
-                    unit_radial_vector;
+                    lubrication_gap_factor(gap, h_min, h_max) *
+                    radial_velocity * unit_radial_vector;
 
                   // A particle can be close to several others: the force of
                   // each pair is added to the force of both particles.
@@ -1321,18 +1393,12 @@ IBParticlesDEM<dim>::calculate_pw_lubrication_force(
                 ((point_to_particle_vector * normal) / (normal.norm_square())) *
                 normal;
 
-              double gap = (projected_vector.norm()) - particle.radius;
+              const double gap = (projected_vector.norm()) - particle.radius;
 
               if (gap > 0 and gap < h_max)
                 // This means that the particles is very close to the wall
                 // but not in contact
                 {
-                  // Limit the smallest gap calculated
-                  if (gap < h_min)
-                    {
-                      gap = h_min;
-                    }
-
                   // Unit vector from the wall to the particle. Its norm is
                   // not zero since the gap is positive. The radial velocity
                   // is positive when the particle approaches the wall.
@@ -1346,12 +1412,14 @@ IBParticlesDEM<dim>::calculate_pw_lubrication_force(
                   // diameter, so the effective diameter is the diameter of
                   // the particle and the force is 6 pi mu R^2 U / h. The
                   // 1/h_max term makes the force vanish at the end of the
-                  // lubrication range.
+                  // lubrication range. Below h_min, the force fades linearly
+                  // to zero at contact, as for a pair of particles, so that
+                  // it is continuous there; see lubrication_gap_factor.
                   const double       effective_diameter = 2. * particle.radius;
                   const Tensor<1, 3> f_lub =
                     1.5 * PI * mu * effective_diameter * effective_diameter *
-                    (1. / gap - 1. / h_max) * radial_velocity *
-                    unit_radial_vector;
+                    lubrication_gap_factor(gap, h_min, h_max) *
+                    radial_velocity * unit_radial_vector;
 
                   // A particle can be close to several walls: the force of
                   // each wall is added.

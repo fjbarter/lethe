@@ -4666,7 +4666,7 @@ namespace Parameters
           "lubrication range min",
           Patterns::Tools::Convert<double>::to_string(lubrication_range_min),
           Patterns::Double(0.),
-          "Smallest gap considered for the lubrification force calculation. This value is multiplied by the smallest cell size");
+          "Gap below which the lubrication force fades linearly to zero at contact. This value is multiplied by the smallest cell size");
 
         prm.declare_entry(
           "explicit contact impulsion",
