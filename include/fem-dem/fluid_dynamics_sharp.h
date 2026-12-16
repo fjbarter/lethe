@@ -1386,6 +1386,12 @@ private:
    * which loops over every coarse cell: with a fine coarse mesh, calling it for
    * every particle at every Newton iteration cost seconds.
    *
+   * Only the process owning the cell found decides, and the result is
+   * reduced over all processes, so this is a collective call that returns
+   * the same value everywhere. Artificial cells away from the owned ones can
+   * be coarse with straight faces, which misplace points near a curved
+   * boundary.
+   *
    * @param[in] particle_index Index of the particle, whose last cell is kept.
    * @param[in] point Point to locate, already wrapped into the periodic
    * domain.

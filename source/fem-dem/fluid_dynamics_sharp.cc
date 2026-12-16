@@ -6895,7 +6895,27 @@ FluidDynamicsSharp<dim>::setup_dofs_fd()
   // entries needed by the Sharp constraint equations.
   auto &nonzero_constraints = this->get_nonzero_constraints();
 
-  DynamicSparsityPattern dsp(this->locally_relevant_dofs);
+  // Rows this process can write. Condensing an element matrix adds its
+  // constrained rows into their masters' rows. The constraints imported from
+  // the owners above can have masters outside the locally relevant DoFs: a
+  // hanging node on one periodic face constrained to the coarse face across
+  // the seam, owned by a process that is not a neighbour. A
+  // DynamicSparsityPattern silently drops rows outside its row set, so those
+  // rows would be missing from the matrix and the assembly would throw on that
+  // process only, leaving the others waiting in the matrix compress.
+  IndexSet writable_rows = this->locally_relevant_dofs;
+  for (const auto dof : this->locally_relevant_dofs)
+    for (const auto *constraints :
+         {&this->zero_constraints, &this->nonzero_constraints})
+      if (const auto *entries = constraints->get_constraint_entries(dof))
+        for (const auto &[master_dof, weight] : *entries)
+          {
+            (void)weight;
+            writable_rows.add_index(master_dof);
+          }
+  writable_rows.compress();
+
+  DynamicSparsityPattern dsp(writable_rows);
   DoFTools::make_sparsity_pattern(*this->dof_handler,
                                   dsp,
                                   nonzero_constraints,
@@ -6929,7 +6949,7 @@ FluidDynamicsSharp<dim>::setup_dofs_fd()
     dsp,
     this->dof_handler->locally_owned_dofs(),
     this->mpi_communicator,
-    this->locally_relevant_dofs);
+    writable_rows);
 
   this->system_matrix.reinit(this->locally_owned_dofs,
                              this->locally_owned_dofs,
@@ -7701,52 +7721,65 @@ FluidDynamicsSharp<dim>::particle_point_is_in_domain(
   std::optional<active_cell_iterator> &last_cell =
     particle_domain_cells[particle_index];
 
-  // A particle moves a small fraction of a cell between two calls, so it is
-  // nearly always in its last cell or in a cell sharing a vertex with it.
-  // Every cell of a p::d::Triangulation exists on every process (as an
-  // artificial cell away from the owned ones), so this works on all of them.
-  if (last_cell)
-    {
-      std::vector<active_cell_iterator> ring = {*last_cell};
-      std::vector<active_cell_iterator> visited;
-      constexpr unsigned int            n_rings = 2;
-      for (unsigned int r = 0; r <= n_rings; ++r)
-        {
-          std::vector<active_cell_iterator> next_ring;
-          for (const auto &cell : ring)
-            {
-              if (std::find(visited.begin(), visited.end(), cell) !=
-                  visited.end())
-                continue;
-              visited.push_back(cell);
-              if (cell->point_inside(point))
-                {
-                  last_cell = cell;
-                  return true;
-                }
-              if (r == n_rings)
-                continue;
-              for (const unsigned int f : cell->face_indices())
-                if (!cell->at_boundary(f) && cell->neighbor(f)->is_active())
-                  next_ring.emplace_back(cell->neighbor(f));
-            }
-          ring = std::move(next_ring);
-        }
-    }
+  // Away from its owned cells, a process only has artificial cells, often
+  // coarse ones. Their faces are straight even on a curved boundary, so on a
+  // curved wall they can miss a point inside the domain (a coarse cell of a
+  // tube wall spans a chord well inside the circle) or, on a concave wall,
+  // contain one outside it. Only the process owning the cell that contains
+  // the point decides, and the answer is reduced so that every process takes
+  // the same branch of the particle update; otherwise the processes diverge
+  // and the next collective call fails.
+  const auto locate_locally = [&]() -> bool {
+    // A particle moves a small fraction of a cell between two calls, so it is
+    // nearly always in its last cell or in a cell sharing a vertex with it.
+    // Every cell of a p::d::Triangulation exists on every process (as an
+    // artificial cell away from the owned ones), so this works on all of
+    // them.
+    if (last_cell)
+      {
+        std::vector<active_cell_iterator> ring = {*last_cell};
+        std::vector<active_cell_iterator> visited;
+        constexpr unsigned int            n_rings = 2;
+        for (unsigned int r = 0; r <= n_rings; ++r)
+          {
+            std::vector<active_cell_iterator> next_ring;
+            for (const auto &cell : ring)
+              {
+                if (std::find(visited.begin(), visited.end(), cell) !=
+                    visited.end())
+                  continue;
+                visited.push_back(cell);
+                if (cell->point_inside(point))
+                  {
+                    last_cell = cell;
+                    return cell->is_locally_owned();
+                  }
+                if (r == n_rings)
+                  continue;
+                for (const unsigned int f : cell->face_indices())
+                  if (!cell->at_boundary(f) && cell->neighbor(f)->is_active())
+                    next_ring.emplace_back(cell->neighbor(f));
+              }
+            ring = std::move(next_ring);
+          }
+      }
 
-  try
-    {
-      last_cell = LetheGridTools::find_cell_around_point_with_tree(
-        *this->dof_handler,
-        point,
-        sharp_ib_periodic_boundaries.is_periodic_enabled());
-      return true;
-    }
-  catch (...)
-    {
-      last_cell.reset();
-      return false;
-    }
+    try
+      {
+        last_cell = LetheGridTools::find_cell_around_point_with_tree(
+          *this->dof_handler,
+          point,
+          sharp_ib_periodic_boundaries.is_periodic_enabled());
+        return (*last_cell)->is_locally_owned();
+      }
+    catch (...)
+      {
+        last_cell.reset();
+        return false;
+      }
+  };
+
+  return Utilities::MPI::logical_or(locate_locally(), this->mpi_communicator);
 }
 
 
